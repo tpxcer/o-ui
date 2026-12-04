@@ -26,6 +26,7 @@ test('prism-ripple 与 prism-mascots 遵循减少动态效果与可见性停帧�
   assert.match(rippleTs, /event\.target instanceof Element/);
   assert.match(rippleTs, /MAX_GLYPH_PIXELS/);
   assert.match(rippleTs, /releaseBuffers/);
+  assert.doesNotMatch(rippleTs, /prism-horizon-canvas|drawHorizon/);
   assert.match(mascotsTs, /prefers-reduced-motion:\s*reduce/);
   assert.match(mascotsTs, /visibilitychange/);
   assert.match(mascotsTs, /#d97757/i);

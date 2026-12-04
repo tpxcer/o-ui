@@ -106,9 +106,9 @@
 @media (pointer: coarse) { :root { --control: 44px; } }
 * { box-sizing: border-box; }
 body { margin: 0; }
-/* 字符波与地平线光晕激活时淡化兜底极光层，避免多层叠加过亮。 */
+/* 字符波激活时关闭兜底极光层，保持纯净黑曜/冷晶底色衬托字符波。 */
 body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: var(--aurora); transition: opacity .35s ease; }
-body.has-prism-backdrop::before { opacity: .22; }
+body.has-prism-backdrop::before { opacity: 0; }
 .card, .sidebar { -webkit-backdrop-filter: var(--glass); backdrop-filter: var(--glass); }
 ::selection { background: color-mix(in srgb, var(--blue) 30%, transparent); }
 button, a { -webkit-tap-highlight-color: transparent; }

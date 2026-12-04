@@ -1,5 +1,5 @@
-// 首页字符波与底部地平线光晕（参考 tpxcer/obsidian-prism 的深空黑曜 / 白昼冷晶光学风格，独立轻量实现）。
-// 仅在首页激活，离开首页或标签页隐藏时自动停帧休眠；遵循 prefers-reduced-motion 静态降级。
+// 页面等宽字符波背景（参考 tpxcer/obsidian-prism 的深空黑曜 / 白昼冷晶光学风格，独立轻量实现）。
+// 标签页隐藏时自动停帧休眠；遵循 prefers-reduced-motion 静态降级。
 import './prism-ripple.css';
 
 const DIGITS = '0123456789';
@@ -282,8 +282,6 @@ function glyphChar(col: number, row: number, tick: number): string {
   return GLYPHS[idx] ?? '0';
 }
 
-const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
-
 const MAX_GLYPH_PIXELS = 4_000_000;
 const MAX_GLYPH_SIDE = 3200;
 
@@ -303,16 +301,13 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
   const host = document.createElement('div');
   host.className = options.fullscreen ? 'prism-backdrop is-fullscreen' : 'prism-backdrop';
   host.setAttribute('aria-hidden', 'true');
-  const horizonCanvas = document.createElement('canvas');
-  horizonCanvas.className = 'prism-horizon-canvas';
   const glyphCanvas = document.createElement('canvas');
   glyphCanvas.className = 'prism-glyph-canvas';
-  host.append(horizonCanvas, glyphCanvas);
+  host.append(glyphCanvas);
   container.prepend(host);
 
-  const horizonCtx = horizonCanvas.getContext('2d');
   const glyphCtx = glyphCanvas.getContext('2d');
-  if (!horizonCtx || !glyphCtx) {
+  if (!glyphCtx) {
     return {
       setActive(active: boolean) {
         host.classList.toggle('is-active', active);
@@ -342,10 +337,7 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
   let edge = new Float32Array(0);
   let breathPhase = new Float32Array(0);
   let glowTrail = new Float32Array(0);
-  let horizonImg: ImageData | null = null;
-  let horizonPixels: Uint32Array | null = null;
   let lastFrameMs = 0;
-  let lastHorizonMs = 0;
   let lastMoveMs = 0;
   let pointerX = -9999;
   let pointerY = -9999;
@@ -357,7 +349,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
     { x: 0, y: 0, radius: 1, strength: 0, hue: 0 },
     { x: 0, y: 0, radius: 1, strength: 0, hue: 0 },
   ];
-  const scratchRgb: RGB = [0, 0, 0];
   const scratchRgb2: RGB = [0, 0, 0];
 
   function isStill(): boolean {
@@ -374,12 +365,8 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
   let resizeTimer = 0;
 
   function releaseBuffers(): void {
-    horizonCanvas.width = 0;
-    horizonCanvas.height = 0;
     glyphCanvas.width = 0;
     glyphCanvas.height = 0;
-    horizonImg = null;
-    horizonPixels = null;
     width = 0;
     height = 0;
     cols = 0;
@@ -402,15 +389,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
 
       glyphCanvas.width = Math.max(1, Math.round(width * dpr));
       glyphCanvas.height = Math.max(1, Math.round(height * dpr));
-
-      // 底部地平线光晕按适中像素分辨率绘制后平滑放大，保证柔滑且低开销。
-      const hScale = Math.min(0.55, 560 / Math.max(width, 1));
-      const hw = Math.max(120, Math.min(560, Math.round(width * hScale)));
-      const hh = Math.max(80, Math.min(360, Math.round(height * hScale)));
-      horizonCanvas.width = hw;
-      horizonCanvas.height = hh;
-      horizonImg = horizonCtx!.createImageData(hw, hh);
-      horizonPixels = new Uint32Array(horizonImg.data.buffer);
 
       const n = cols * rows;
       waves = new WaveField(cols, rows);
@@ -449,83 +427,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
     waves.disturb(Math.round(cols * 0.5), baseRow, 0.9, 44, 0.55, 3.2, 0);
     waves.disturb(Math.round(cols * 0.22), baseRow, 0.72, 36, 0.52, 3.0, 0.08);
     waves.disturb(Math.round(cols * 0.78), baseRow, 0.72, 36, 0.52, 3.0, 0.14);
-  }
-
-  function drawHorizon(timeSec: number): void {
-    if (!horizonImg || !horizonPixels) return;
-    const w = horizonImg.width;
-    const h = horizonImg.height;
-    horizonPixels.fill(0);
-    const reach = 0.48;
-    for (let py = 0; py < h; py++) {
-      const uvY = 1 - py / h;
-      const yNorm = uvY / reach;
-      if (yNorm > 1.48) continue;
-      const persp = 1 / (0.55 + uvY);
-      const gyBase = height * Math.log(0.55 + uvY);
-      const rowOff = py * w;
-      for (let px = 0; px < w; px++) {
-        const uvX = px / w;
-        const cssX = uvX * width;
-        const waveA = Math.sin(uvX * 5.2 - timeSec * 0.68);
-        const waveB = Math.sin(uvX * 8.6 + timeSec * 0.46 + 1.4);
-        const curtain = 0.5 + 0.32 * waveA + 0.18 * waveB;
-        const jut = (valueNoise(cssX / 220 + timeSec * 0.18, timeSec * 0.11) - 0.5) * 0.68 + (waveA * 0.65 + waveB * 0.35) * 0.24;
-        const hJut = Math.max(0, yNorm + 0.24 * jut);
-        const edgeFade = uvX < 0.28 ? 0.36 + 0.64 * smoothstep(uvX / 0.28) : uvX > 0.72 ? 0.36 + 0.64 * smoothstep((1 - uvX) / 0.28) : 1;
-        const gVal = Math.exp(-hJut * hJut * 4) * (0.78 + 0.42 * curtain) * edgeFade;
-        const field = Math.min(1, gVal * 1.12);
-        if (field < 0.01) continue;
-
-        const mixSky = 0.5 + 0.5 * Math.sin(uvX * 3.2 + timeSec * 0.48);
-        const pPhase = uvX * 1.15 - timeSec * 0.16 + 0.14 * yNorm;
-        sampleSpectrum(pPhase, dark, scratchRgb);
-
-        // 透视点阵波浪（与 hero-dark.webp / hero-light.webp 底部一致）
-        const gx = (cssX - width * 0.5) * persp;
-        const gy = gyBase + 10 * Math.sin(gx * 0.007 + timeSec * 0.42) - timeSec * 1.4;
-        const cx = gx / 7 - Math.floor(gx / 7) - 0.5;
-        const cy = gy / 7 - Math.floor(gy / 7) - 0.5;
-        const dist = Math.hypot(cx, cy);
-        const band = smoothstep((field - 0.22) / 0.26) * (1 - smoothstep((field - 0.74) / 0.26));
-
-        let R: number, G: number, B: number, A: number;
-        if (dark) {
-          let baseR = 49 + 43 * mixSky;
-          let baseG = 134 + 64 * mixSky;
-          let baseB = 255 - 3 * mixSky;
-          const wP = 0.24 * smoothstep((field - 0.06) / 0.36);
-          baseR += (scratchRgb[0] - baseR) * wP;
-          baseG += (scratchRgb[1] - baseG) * wP;
-          baseB += (scratchRgb[2] - baseB) * wP;
-          const dotA = dist < 0.27 ? (1 - smoothstep((dist - 0.12) / 0.15)) * band * 0.68 : 0;
-          const fillA = field * 0.44;
-          R = Math.min(255, Math.round(baseR + dotA * 76));
-          G = Math.min(255, Math.round(baseG + dotA * 56));
-          B = Math.min(255, Math.round(baseB + dotA * 24));
-          A = Math.min(255, Math.round((fillA + dotA * (1 - fillA)) * 255));
-        } else {
-          const skyR = 37 + 19 * mixSky;
-          const skyG = 110 + 79 * mixSky;
-          const skyB = 242 + 6 * mixSky;
-          const wP = 0.42 * smoothstep((field - 0.05) / 0.35);
-          const baseR = skyR + (scratchRgb[0] - skyR) * wP;
-          const baseG = skyG + (scratchRgb[1] - skyG) * wP;
-          const baseB = skyB + (scratchRgb[2] - skyB) * wP;
-          const fillA = Math.min(0.54, field * 0.46);
-          const dotA = dist < 0.25 ? (1 - smoothstep((dist - 0.13) / 0.12)) * band * 0.56 : 0;
-          R = Math.min(255, Math.round(baseR * 0.92));
-          G = Math.min(255, Math.round(baseG * 0.92));
-          B = Math.min(255, Math.round(baseB));
-          A = Math.min(255, Math.round((fillA + dotA * (1 - fillA)) * 255));
-        }
-        if (A <= 1) continue;
-        horizonPixels[rowOff + px] = LITTLE_ENDIAN
-          ? ((A << 24) | (B << 16) | (G << 8) | R) >>> 0
-          : ((R << 24) | (G << 16) | (B << 8) | A) >>> 0;
-      }
-    }
-    horizonCtx!.putImageData(horizonImg, 0, 0);
   }
 
   function drawGlyphs(nowMs: number, dtSec: number): void {
@@ -680,13 +581,7 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
       pointerStrength = Math.max(0, pointerStrength - dtSec * 2.2);
     }
 
-    const seconds = (nowMs - startMs) / 1000;
-    const horizonGap = busy ? 55 : 110;
     try {
-      if (still || nowMs - lastHorizonMs >= horizonGap) {
-        drawHorizon(still ? 1.8 : seconds);
-        lastHorizonMs = nowMs;
-      }
       drawGlyphs(nowMs, dtSec);
     } catch {
       releaseBuffers();
@@ -757,7 +652,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
   const onVisibility = () => {
     if (document.hidden) stop();
     else if (active) {
-      lastHorizonMs = 0;
       schedule();
     }
   };
@@ -765,7 +659,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
   const onMotionChange = () => {
     stop();
     if (active) {
-      lastHorizonMs = 0;
       schedule();
     }
   };
@@ -777,7 +670,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
       resizeTimer = 0;
       if (!active || disposed) return;
       layout();
-      lastHorizonMs = 0;
       schedule();
     }, 120);
   };
@@ -802,7 +694,6 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
       if (active) {
         readThemeTokens();
         layout();
-        lastHorizonMs = 0;
         schedule();
       } else {
         if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
@@ -813,12 +704,10 @@ export function mountPrismRipple(container: HTMLElement = document.body, options
     refreshTheme() {
       if (disposed) return;
       readThemeTokens();
-      lastHorizonMs = 0;
       if (active) {
         if (width === 0 || height === 0) layout();
         if (isStill()) {
           try {
-            drawHorizon(1.8);
             drawGlyphs(performance.now(), 0);
           } catch { releaseBuffers(); }
         } else {

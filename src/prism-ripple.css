@@ -1,4 +1,4 @@
-/* 首页字符波与底部地平线光晕画布（参考 obsidian-prism 的深空黑曜与白昼冷晶视觉风格） */
+/* 页面等宽字符波背景画布（参考 obsidian-prism 的深空黑曜与白昼冷晶视觉风格） */
 .prism-backdrop {
   position: fixed;
   top: 0;
@@ -20,7 +20,6 @@
   left: 0;
 }
 
-.prism-horizon-canvas,
 .prism-glyph-canvas {
   position: absolute;
   inset: 0;
@@ -28,14 +27,6 @@
   height: 100%;
   display: block;
   pointer-events: none;
-}
-
-.prism-horizon-canvas {
-  z-index: 0;
-}
-
-.prism-glyph-canvas {
-  z-index: 1;
 }
 
 @media (max-width: 700px) {
