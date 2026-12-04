@@ -1,0 +1,41 @@
+/* 首页字符波与底部地平线光晕画布（参考 obsidian-prism 的深空黑曜与白昼冷晶视觉风格） */
+.prism-backdrop {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: var(--sidebar-width);
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity .35s ease;
+}
+
+.prism-backdrop.is-active {
+  opacity: 1;
+}
+
+.prism-horizon-canvas,
+.prism-glyph-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.prism-horizon-canvas {
+  z-index: 0;
+}
+
+.prism-glyph-canvas {
+  z-index: 1;
+}
+
+@media (max-width: 700px) {
+  .prism-backdrop {
+    left: 0;
+  }
+}

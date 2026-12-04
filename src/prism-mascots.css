@@ -1,0 +1,139 @@
+/* 首页双像素小宠物舞台（Clawd 暖橘小螃蟹 + Cat 鸢尾紫小猫 + 昼夜像素小摆件，参考 obsidian-prism 像素美学） */
+#home-view > .page-heading {
+  align-items: flex-end;
+  margin-bottom: 12px;
+  gap: 12px 16px;
+}
+
+.prism-mascot-slot {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  flex: none;
+  margin-top: -22px;
+  margin-bottom: -12px;
+  padding-right: 14px;
+  z-index: 3;
+  user-select: none;
+}
+
+.prism-mascot-stage {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.prism-habitat {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  margin-right: 6px;
+  margin-bottom: 1px;
+  pointer-events: none;
+}
+
+.prism-habitat::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 44%;
+  width: 44px;
+  height: 44px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: radial-gradient(circle, rgb(92 198 252 / .28) 0%, rgb(155 114 203 / .14) 44%, transparent 76%);
+  pointer-events: none;
+  animation: prism-hab-glow 4.8s ease-in-out infinite;
+}
+
+:root[data-theme="light"] .prism-habitat::before {
+  background: radial-gradient(circle, rgb(217 119 6 / .18) 0%, rgb(194 89 52 / .08) 46%, transparent 76%);
+}
+
+@keyframes prism-hab-glow {
+  0%, 100% { opacity: .72; transform: translate(-50%, -50%) scale(.95); }
+  50% { opacity: 1; transform: translate(-50%, -50%) scale(1.06); }
+}
+
+.prism-mascot-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+  border-radius: 8px;
+  transition: transform .16s cubic-bezier(.34, 1.4, .64, 1);
+}
+
+.prism-mascot-btn:hover {
+  transform: translateY(-2px);
+}
+
+.prism-mascot-btn:active {
+  transform: translateY(1px) scale(.96);
+}
+
+.prism-mascot-btn:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.prism-mascot-canvas,
+.prism-habitat-canvas {
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.prism-mascot-btn.is-rainbow::after {
+  content: "";
+  position: absolute;
+  inset: 14px 4px 2px 4px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgb(155 114 203 / .34) 0%, rgb(66 133 244 / .22) 45%, transparent 74%);
+  pointer-events: none;
+  z-index: -1;
+}
+
+@media (max-width: 700px) {
+  #home-view > .page-heading {
+    flex-wrap: wrap;
+    margin-top: 2px;
+    margin-bottom: 10px;
+  }
+  .prism-mascot-slot {
+    margin-left: auto;
+    margin-top: -24px;
+    margin-bottom: -10px;
+    padding-right: 4px;
+  }
+  .prism-mascot-stage {
+    transform: scale(.82);
+    transform-origin: right bottom;
+  }
+  .prism-habitat {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .prism-mascot-stage {
+    transform: scale(.74);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prism-habitat::before {
+    animation: none;
+    opacity: .82;
+  }
+  .prism-mascot-btn {
+    transition: none;
+  }
+}

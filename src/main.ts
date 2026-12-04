@@ -18,6 +18,8 @@ import { requireLogin } from './auth.ts';
 import { api, jsonBody } from './api.ts';
 import { confirmAction } from './confirm.ts';
 import { downloadIcon, startUpgrade, type PanelVersion } from './upgrade.ts';
+import { mountPrismRipple, type PrismRippleController } from './prism-ripple.ts';
+import { mountPrismMascots, type PrismMascotsController } from './prism-mascots.ts';
 import './style.css';
 import { lang, languageButton, locale, setLang, t } from './i18n.ts';
 import { panelBase, panelPage, pageURL, type PanelPage } from './panel-routing.ts';
@@ -71,6 +73,7 @@ function field(label: string, value: string, sensitive = false): string {
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const accessBase = panelBase();
+let disposePrism = (): void => {};
 async function start(): Promise<void> {
 const authenticated = await requireLogin();
 app.innerHTML = `
@@ -90,7 +93,7 @@ app.innerHTML = `
   <main id="main" tabindex="-1">
     <div class="demo-notice">${icon('info')}<span>${t('资源、入站与客户端仍为演示 · 登录、Xray 版本与设置草稿已接入本机服务；不连接 VPS', 'Resources, inbounds and clients are demo data · sign-in, Xray versions and settings drafts use the local service')}</span></div>
     <div id="home-view">
-    <header class="page-heading"><div><h1 class="page-title" tabindex="-1">${t('系统状态', 'Dashboard')}</h1><p>${t('服务器资源、网速与 Xray 运行概况。', 'Server resources, network speed and Xray at a glance.')}</p></div></header>
+    <header class="page-heading"><div><h1 class="page-title" tabindex="-1">${t('系统状态', 'Dashboard')}</h1><p>${t('服务器资源、网速与 Xray 运行概况。', 'Server resources, network speed and Xray at a glance.')}</p></div><div class="prism-mascot-slot" id="prism-mascot-slot"></div></header>
     <section class="card status-card" aria-label="${t('资源状态（演示）', 'Resource status (demo)')}">
       <div class="network-panel"><div class="section-label info-tip-host">${t('整体速度', 'Overall speed')}${authenticated ? '' : infoTip(t('当前趋势是固定演示样本，并非采集结果。', 'The current trend is a fixed demo sample, not collected data.'))}</div>
         <div class="speed-readings"><div class="speed upload"><span class="speed-label"><b></b>${t('上传', 'Upload')}</span><strong>${icon('arrow-up')}268.00 <small>KB/s</small></strong></div>
@@ -163,6 +166,22 @@ if (authenticated) {
 
 function refreshIcons(): void { createIcons({ icons, attrs: { 'stroke-width': 1.7 } }); }
 installInfoTips();
+let prismRipple: PrismRippleController | null = null;
+let prismMascots: PrismMascotsController | null = null;
+prismRipple = mountPrismRipple(document.body);
+const mascotSlot = document.querySelector<HTMLElement>('#prism-mascot-slot');
+if (mascotSlot) {
+  prismMascots = mountPrismMascots(mascotSlot, {
+    onPulse: (x, y, strength) => prismRipple?.pulseAt(x, y, strength),
+  });
+  prismMascots.setMood(authenticated ? 'unknown' : 'demo');
+}
+disposePrism = () => {
+  prismRipple?.dispose();
+  prismMascots?.dispose();
+  prismRipple = null;
+  prismMascots = null;
+};
 
 // 主题三档循环：深色 → 浅色 → 跟随系统；没保存过选择时沿用原来的深色默认（用户2026-10-27要求加跟随系统）。
 type ThemeChoice = 'dark' | 'light' | 'system';
@@ -177,6 +196,8 @@ function applyTheme(): void {
   themeToggle.setAttribute('aria-label', label); themeToggle.title = label;
   themeToggle.innerHTML = icon(themeChoice === 'system' ? 'sun-moon' : themeChoice === 'dark' ? 'moon' : 'sun');
   refreshIcons();
+  prismRipple?.refreshTheme();
+  prismMascots?.refreshTheme();
 }
 let savedTheme: string | null = null;
 try { savedTheme = localStorage.getItem('independent-panel-theme'); } catch { /* 禁用存储不影响主题切换。 */ }
@@ -375,6 +396,9 @@ const runtime = initRuntime((status, at) => {
   latestRuntime = status;
   xraySettings?.setRuntime(status, at);
   management?.setRuntime(status, at);
+  if (authenticated) {
+    prismMascots?.setMood(!status ? 'unknown' : status.running ? 'running' : status.unexpectedExit ? 'error' : 'stopped');
+  }
   const label = document.querySelector('#core-home-status');
   if (label) {
     const text = runtimeStatusText(status), tone = `core-stopped status-badge is-${status?.running ? 'good' : status?.unexpectedExit ? 'bad' : 'muted'}`;
@@ -420,6 +444,9 @@ function navigate(page: string, historyMode: 'push' | 'replace' | 'none' = 'push
   document.querySelector<HTMLElement>('#workspace-view')!.hidden = !['inbounds', 'clients'].includes(page);
   document.querySelector<HTMLElement>('#core-view')!.hidden = page !== 'xray';
   document.querySelector<HTMLElement>('#panel-view')!.hidden = page !== 'settings';
+  const isHome = page === 'home';
+  prismRipple?.setActive(isHome);
+  prismMascots?.setActive(isHome);
   if (['inbounds', 'clients'].includes(page)) management?.render(page as 'inbounds' | 'clients');
   if (page === 'xray') xraySettings!.render();
   if (page === 'settings') panelSettings.render();
@@ -461,6 +488,7 @@ document.querySelector('#logout')?.addEventListener('click', () => {
 }
 window.addEventListener('panel-session-expired', () => {
   document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dialog => dialog.close());
+  disposePrism();
   document.querySelector('#app')?.replaceChildren();
   location.reload();
 }, { once: true });

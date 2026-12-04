@@ -1,89 +1,114 @@
-/* 设计令牌：透明磨砂——固定的柔和极光底色上，卡片、侧栏与弹窗用半透明面加背景模糊；深浅两套各自调校，组件只引用令牌。
-   弹窗（二级窗口）用--panel：与首页同一套极光色调的半透明面，加更强的背景模糊，复杂背景上也清晰；
-   --overlay是菜单、提示等小浮层，更不透明以保证可读；--menu是原生下拉选项，必须不透明。 */
+/* 设计令牌：Obsidian Prism（深空黑曜 / 白昼冷晶）烟熏光学切面——深浅双模式均由本文件集中定义，组件只引用令牌。
+   卡片与侧栏采用细腻的半透明磨砂与顶边高光（Smoked Obsidian / Crystal），透出首页字符波与地平线光晕同时保持高对比度；
+   --panel 用于二级弹窗，--overlay 用于浮层提示，--menu 用于原生下拉选项。 */
 :root {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   font-size: 14px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   color-scheme: dark;
-  --background: #08090d;
-  --aurora: radial-gradient(ellipse 60vmax 45vmax at 22% -6%, rgb(58 110 232 / .42), transparent 64%), radial-gradient(ellipse 50vmax 42vmax at 96% 22%, rgb(139 92 246 / .34), transparent 62%), radial-gradient(ellipse 58vmax 46vmax at 62% 108%, rgb(20 184 166 / .26), transparent 64%);
-  --surface: rgb(255 255 255 / .045);
-  --sidebar: rgb(255 255 255 / .03);
-  --overlay: rgb(22 24 31 / .82);
-  --panel: linear-gradient(155deg, rgb(58 110 232 / .2), rgb(139 92 246 / .12) 50%, rgb(20 184 166 / .1)), rgb(16 18 26 / .5);
-  --scrim: rgb(0 0 0 / .32);
-  --menu: #1a1c24;
-  --glass: blur(24px) saturate(160%);
-  --glass-strong: blur(40px) saturate(180%);
-  --raised: rgb(255 255 255 / .06);
-  --border: rgb(255 255 255 / .09);
-  --border-strong: rgb(255 255 255 / .15);
-  --input: rgb(0 0 0 / .25);
-  --text: #ececef;
-  --muted: #8b8e99;
-  --blue: #6b9cf7;
-  --accent-bg: #3a6ee8;
-  --green: #4cc38a;
-  --cyan: #3dc9d6;
-  --orange: #f0a050;
-  --purple: #b39cfb;
-  --warning: #f0b429;
-  --danger: #f26b6b;
-  --active: color-mix(in srgb, var(--blue) 14%, transparent);
-  --track: rgb(255 255 255 / .09);
-  --series-1: #3987e5;
-  --series-2: #2ea043;
-  --radius-lg: 14px;
+  --background: #0b0b0e;
+  --content-bg: #0e0e11;
+  --aurora: radial-gradient(ellipse 68vmax 38vmax at 50% 106%, rgb(49 134 255 / .16), transparent 62%), radial-gradient(ellipse 46vmax 34vmax at 18% -8%, rgb(66 133 244 / .11), transparent 64%), radial-gradient(ellipse 44vmax 32vmax at 88% 12%, rgb(155 114 203 / .08), transparent 64%);
+  --surface: rgb(20 20 24 / .74);
+  --surface-hover: rgb(24 25 31 / .84);
+  --sidebar: rgb(9 9 11 / .84);
+  --overlay: rgb(23 24 30 / .92);
+  --panel: linear-gradient(172deg, rgb(255 255 255 / .035), rgb(160 185 245 / .015) 38%, rgb(10 11 16 / .22)), rgb(19 20 25 / .93);
+  --scrim: rgb(9 9 11 / .68);
+  --menu: #141418;
+  --glass: blur(22px) saturate(145%);
+  --glass-strong: blur(34px) saturate(165%);
+  --raised: rgb(255 255 255 / .055);
+  --border: rgb(218 228 255 / .08);
+  --border-strong: rgb(218 228 255 / .14);
+  --specular: rgb(255 255 255 / .10);
+  --input: rgb(11 11 14 / .62);
+  --text: #f2f2f5;
+  --muted: #8a8a98;
+  --blue: #669df6;
+  --accent-bg: #346be0;
+  --green: #50a37b;
+  --cyan: #5cc6fc;
+  --orange: #d97757;
+  --purple: #9b72cb;
+  --warning: #f2b84b;
+  --danger: #e5534b;
+  --prism-cobalt: #4285f4;
+  --prism-iris: #9b72cb;
+  --prism-coral: #ea4335;
+  --prism-amber: #fbbc04;
+  --prism-line: linear-gradient(90deg, transparent 2%, rgb(255 255 255 / .55) 14%, var(--prism-cobalt) 34%, var(--prism-iris) 56%, var(--prism-coral) 76%, var(--prism-amber) 90%, transparent 98%);
+  --ripple-ink: #92949c;
+  --ripple-wave: #d6dae4;
+  --nav-bar: linear-gradient(#5cc6fc, #3186ff);
+  --nav-glow: 0 0 9px rgb(92 198 252 / .55);
+  --active: rgb(255 255 255 / .068);
+  --track: rgb(218 228 255 / .10);
+  --series-1: #5cc6fc;
+  --series-2: #50a37b;
+  --radius-lg: 13px;
   --radius: 10px;
-  --radius-sm: 8px;
+  --radius-sm: 7px;
   --control: 36px;
   --sidebar-width: 224px;
-  --shadow: inset 0 1px 0 rgb(255 255 255 / .07), 0 8px 28px rgb(0 0 0 / .3);
-  --shadow-pop: 0 24px 60px rgb(0 0 0 / .55), 0 0 0 1px rgb(255 255 255 / .04);
-  --focus: 0 0 0 3px color-mix(in srgb, var(--blue) 35%, transparent);
+  --shadow: inset 0 1px 0 var(--specular), 0 12px 32px -10px rgb(0 0 0 / .62), 0 2px 6px -1px rgb(0 0 0 / .36);
+  --shadow-pop: inset 0 1px 0 var(--specular), 0 24px 60px -12px rgb(0 0 0 / .72), 0 0 0 1px rgb(218 228 255 / .08);
+  --focus: 0 0 0 3px color-mix(in srgb, var(--blue) 36%, transparent);
   background: var(--background);
   color: var(--text);
 }
 :root[data-theme="light"] {
   color-scheme: light;
-  --background: #eef1f7;
-  --aurora: radial-gradient(ellipse 60vmax 45vmax at 22% -6%, rgb(59 130 246 / .3), transparent 64%), radial-gradient(ellipse 50vmax 42vmax at 96% 22%, rgb(168 85 247 / .24), transparent 62%), radial-gradient(ellipse 58vmax 46vmax at 62% 108%, rgb(20 184 166 / .22), transparent 64%);
-  --surface: rgb(255 255 255 / .58);
-  --sidebar: rgb(255 255 255 / .45);
-  --overlay: rgb(255 255 255 / .84);
-  --panel: linear-gradient(155deg, rgb(59 130 246 / .12), rgb(168 85 247 / .08) 50%, rgb(20 184 166 / .1)), rgb(255 255 255 / .62);
-  --scrim: rgb(15 23 42 / .2);
-  --menu: #fff;
+  --background: #f4f7fb;
+  --content-bg: #f4f7fb;
+  --aurora: radial-gradient(ellipse 68vmax 38vmax at 50% 106%, rgb(37 99 235 / .16), transparent 62%), radial-gradient(ellipse 48vmax 36vmax at 18% -8%, rgb(56 189 248 / .14), transparent 64%), radial-gradient(ellipse 44vmax 34vmax at 88% 12%, rgb(124 58 237 / .10), transparent 64%);
+  --surface: rgb(255 255 255 / .80);
+  --surface-hover: rgb(255 255 255 / .92);
+  --sidebar: rgb(232 238 246 / .84);
+  --overlay: rgb(252 253 255 / .94);
+  --panel: linear-gradient(176deg, rgb(255 255 255 / .97), rgb(241 246 255 / .88)), rgb(255 255 255 / .94);
+  --scrim: rgb(15 23 42 / .32);
+  --menu: #ffffff;
   --raised: rgb(15 23 42 / .045);
-  --border: rgb(15 23 42 / .08);
-  --border-strong: rgb(15 23 42 / .15);
-  --input: rgb(255 255 255 / .65);
-  --text: #16181d;
-  --muted: #5f6470;
+  --border: rgb(15 23 42 / .10);
+  --border-strong: rgb(15 23 42 / .17);
+  --specular: rgb(255 255 255 / .92);
+  --input: rgb(255 255 255 / .84);
+  --text: #0f172a;
+  --muted: #4b5b73;
   --blue: #2563eb;
   --accent-bg: #2563eb;
-  --green: #15803d;
-  --cyan: #0e7490;
-  --orange: #c2410c;
+  --green: #047857;
+  --cyan: #0369a1;
+  --orange: #b54724;
   --purple: #7c3aed;
   --warning: #b45309;
   --danger: #dc2626;
-  --active: color-mix(in srgb, var(--blue) 9%, transparent);
-  --track: rgb(15 23 42 / .08);
-  --series-1: #2a78d6;
-  --series-2: #008300;
-  --shadow: inset 0 1px 0 rgb(255 255 255 / .7), 0 8px 28px rgb(30 41 80 / .08);
-  --shadow-pop: 0 24px 48px rgb(16 24 40 / .16), 0 0 0 1px rgb(16 24 40 / .06);
+  --prism-cobalt: #2563eb;
+  --prism-iris: #7c3aed;
+  --prism-coral: #ea4335;
+  --prism-amber: #d97706;
+  --prism-line: linear-gradient(90deg, transparent 2%, var(--prism-cobalt) 20%, var(--prism-iris) 48%, var(--prism-coral) 74%, var(--prism-amber) 90%, transparent 98%);
+  --ripple-ink: #556682;
+  --ripple-wave: #2563eb;
+  --nav-bar: linear-gradient(#2563eb, #4f46e5);
+  --nav-glow: 0 0 8px rgb(37 99 235 / .42);
+  --active: rgb(255 255 255 / .86);
+  --track: rgb(15 23 42 / .09);
+  --series-1: #2563eb;
+  --series-2: #059669;
+  --shadow: inset 0 1px 0 var(--specular), 0 1px 3px rgb(15 23 42 / .06), 0 10px 28px -6px rgb(30 58 138 / .10);
+  --shadow-pop: inset 0 1px 0 var(--specular), 0 18px 42px -12px rgb(15 23 42 / .18), 0 0 0 1px rgb(15 23 42 / .08);
 }
 /* 触屏保持44px点按区域 */
 @media (pointer: coarse) { :root { --control: 44px; } }
 * { box-sizing: border-box; }
 body { margin: 0; }
-/* 极光底色固定在视口上，滚动时不变形；磨砂面板模糊的就是这一层 */
-body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: var(--aurora); }
+/* 非首页保持极克制的黑曜/冷晶微光底色；首页激活字符波与地平线光晕时让位于画布层。 */
+body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: var(--aurora); transition: opacity .35s ease; }
+body.has-prism-home::before { opacity: .22; }
 .card, .sidebar { -webkit-backdrop-filter: var(--glass); backdrop-filter: var(--glass); }
 ::selection { background: color-mix(in srgb, var(--blue) 30%, transparent); }
 button, a { -webkit-tap-highlight-color: transparent; }
@@ -103,8 +128,8 @@ h2 { font-size: 15px; font-weight: 600; letter-spacing: -.005em; }
 .brand-name::before { content: ""; width: 22px; height: 22px; background: url(./logo.png) center / contain no-repeat; }
 .brand-actions { display: flex; align-items: center; gap: 2px; }
 .brand-title { display: grid; gap: 1px; min-width: 0; }
-/* 标语：渐变细字，侧栏里对齐在图标右侧的名称下方 */
-.slogan { display: block; font-size: 11px; font-weight: 500; letter-spacing: .14em; line-height: 1.5; white-space: nowrap; background: linear-gradient(90deg, var(--blue), var(--purple), var(--cyan)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+/* 标语：棱镜四色渐变细字，侧栏里对齐在图标右侧的名称下方 */
+.slogan { display: block; font-size: 11px; font-weight: 500; letter-spacing: .14em; line-height: 1.5; white-space: nowrap; background: linear-gradient(90deg, var(--prism-cobalt), var(--prism-iris), var(--prism-coral), var(--prism-amber)); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .brand .slogan { padding-left: 31px; }
 .mobile-close { display: none !important; }
 .icon-button { display: inline-flex; justify-content: center; align-items: center; border: 0; background: transparent; color: var(--muted); width: var(--control); height: var(--control); border-radius: var(--radius-sm); flex: none; }
@@ -112,10 +137,11 @@ h2 { font-size: 15px; font-weight: 600; letter-spacing: -.005em; }
 .icon-button svg.lucide { width: 17px; height: 17px; }
 .lang-toggle { font-size: 13px; font-weight: 600; letter-spacing: .02em; }
 nav { padding: 6px 10px; }
-.nav-item { width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px; margin: 2px 0; min-height: var(--control); border-radius: var(--radius-sm); border: 0; background: transparent; color: var(--muted); text-align: left; white-space: nowrap; font-weight: 500; }
+.nav-item { position: relative; width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px; margin: 2px 0; min-height: var(--control); border-radius: var(--radius-sm); border: 1px solid transparent; background: transparent; color: var(--muted); text-align: left; white-space: nowrap; font-weight: 500; }
 .nav-item svg.lucide { width: 17px; height: 17px; }
 .nav-item:hover { background: var(--raised); color: var(--text); }
-.nav-item.active { background: var(--active); color: var(--text); }
+.nav-item.active { background: var(--active); border-color: var(--border); box-shadow: inset 0 1px 0 var(--specular), 0 2px 8px -4px rgb(0 0 0 / .24); color: var(--text); }
+.nav-item.active::before { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--nav-bar); box-shadow: var(--nav-glow); }
 .nav-item.active svg.lucide { color: var(--blue); }
 /* 侧栏底部：GitHub 项目主页（含版本号）与 Telegram 讨论群图标并排；收起侧栏时上下排。 */
 .repo-row { display: flex; align-items: center; gap: 2px; margin: auto 10px 6px; }
@@ -131,11 +157,20 @@ nav { padding: 6px 10px; }
 .sidebar-bottom .nav-item { margin: 2px 0; }
 .collapse-button { border: 0; background: transparent; color: var(--muted); width: 100%; min-height: var(--control); display: grid; place-items: center; border-radius: var(--radius-sm); margin-top: 2px; }
 .collapse-button:hover { background: var(--raised); color: var(--text); }
-main { margin-left: var(--sidebar-width); padding: 20px 28px 40px; outline: none; }
+main { position: relative; z-index: 1; margin-left: var(--sidebar-width); padding: 20px 28px 40px; outline: none; }
 .demo-notice { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); min-height: 26px; margin-bottom: 10px; }
 .demo-notice svg { width: 14px; height: 14px; }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow); min-width: 0; }
+.card { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow); min-width: 0; transition: border-color .18s ease, box-shadow .18s ease; }
+.card::before { content: ""; position: absolute; inset: 0 14px auto 14px; height: 1px; background: var(--prism-line); opacity: 0; pointer-events: none; border-radius: 999px; transition: opacity .25s ease; }
+.card:hover { border-color: var(--border-strong); }
+.card:hover::before { opacity: .65; }
 .status-card { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+.status-card::before { opacity: .88; }
+/* 细腻半透明滚动条，贴合黑曜/冷晶光学质感 */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 34%, transparent); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--muted) 56%, transparent); }
 .network-panel { padding: 18px 22px 14px; min-width: 0; }
 .section-label { color: var(--muted); font-size: 13px; font-weight: 500; margin-bottom: 6px; }
 .speed-readings { display: flex; flex-wrap: wrap; gap: 10px 40px; }
