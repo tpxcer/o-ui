@@ -18,6 +18,30 @@
   user-select: none;
 }
 
+/* 非首页停靠在主区右下角，位于主内容层叠上下文低层（低于工具条/浮层/下拉菜单/侧栏），且仅小宠物实体高度响应点击 */
+.prism-mascot-dock {
+  position: fixed;
+  right: 22px;
+  bottom: 4px;
+  z-index: 2;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  pointer-events: none;
+  user-select: none;
+}
+
+.prism-mascot-dock[hidden] {
+  display: none;
+}
+
+.prism-mascot-dock .prism-mascot-btn {
+  pointer-events: auto;
+  height: 44px;
+  align-items: flex-end;
+  overflow: visible;
+}
+
 .prism-mascot-stage {
   position: relative;
   display: inline-flex;
@@ -116,6 +140,10 @@
   .prism-mascot-stage {
     transform: scale(.82);
     transform-origin: right bottom;
+  }
+  .prism-mascot-dock {
+    right: 10px;
+    bottom: 2px;
   }
   .prism-habitat {
     display: none;

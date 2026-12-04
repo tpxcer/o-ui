@@ -8,6 +8,7 @@ export type MascotMood = 'running' | 'stopped' | 'error' | 'demo' | 'unknown';
 export interface PrismMascotsController {
   setActive(active: boolean): void;
   setMood(mood: MascotMood): void;
+  attachTo(target: HTMLElement): void;
   refreshTheme(): void;
   dispose(): void;
 }
@@ -291,7 +292,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   const catCtx = catCanvas.getContext('2d');
   if (!habCtx || !clawdCtx || !catCtx) {
     slot.replaceChildren();
-    return { setActive() {}, setMood() {}, refreshTheme() {}, dispose() {} };
+    return { setActive() {}, setMood() {}, attachTo() {}, refreshTheme() {}, dispose() {} };
   }
 
   stage.append(habWrap, clawdBtn, catBtn);
@@ -632,6 +633,11 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
     setMood(next: MascotMood) {
       if (disposed || mood === next) return;
       mood = next;
+      if (active) render();
+    },
+    attachTo(target: HTMLElement) {
+      if (disposed || stage.parentElement === target) return;
+      target.replaceChildren(stage);
       if (active) render();
     },
     refreshTheme() {

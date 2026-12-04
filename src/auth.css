@@ -1,8 +1,10 @@
-.auth-screen { position: relative; overflow: hidden; min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px; background: radial-gradient(1100px 520px at 50% 104%, color-mix(in srgb, var(--prism-cobalt) 20%, transparent), transparent 62%), radial-gradient(900px 460px at 50% -10%, color-mix(in srgb, var(--prism-iris) 12%, transparent), transparent 60%); }
+.auth-screen { position: relative; overflow: hidden; min-height: 100dvh; display: grid; place-items: center; padding: 36px 16px 24px; background: var(--background); }
 .auth-backdrop { position: absolute; inset: 0; pointer-events: none; }
 .auth-content { position: relative; z-index: 1; width: min(100%, 400px); }
+.auth-mascot-slot { position: relative; z-index: 2; display: flex; align-items: flex-end; justify-content: flex-end; padding-right: 12px; margin-top: -22px; margin-bottom: -2px; pointer-events: none; user-select: none; }
+.auth-mascot-slot .prism-mascot-btn { pointer-events: auto; }
 .auth-card { width: 100%; padding: 30px 28px 24px; box-shadow: var(--shadow-pop); background: var(--panel); -webkit-backdrop-filter: var(--glass-strong); backdrop-filter: var(--glass-strong); }
-.auth-card::before { opacity: .9; }
+.auth-card::before { opacity: .92; }
 .auth-heading { margin-bottom: 24px; position: relative; }
 .auth-heading .lang-toggle { position: absolute; top: -12px; right: -12px; }
 .auth-heading > span { display: inline-flex; align-items: center; gap: 9px; color: var(--text); font-size: 16px; font-weight: 650; letter-spacing: -.02em; }

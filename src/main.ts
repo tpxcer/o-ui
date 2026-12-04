@@ -134,6 +134,7 @@ app.innerHTML = `
     <div id="workspace-view" hidden></div>
     <div id="core-view" hidden></div>
     <div id="panel-view" hidden></div>
+    <div class="prism-mascot-dock" id="prism-mascot-dock" hidden></div>
   </main>
   <dialog id="detail-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description"><div class="dialog-heading"><h2 id="dialog-title"></h2><button class="icon-button" id="close-dialog" aria-label="${t('关闭弹窗', 'Close dialog')}">${icon('x')}</button></div><div class="dialog-body"><p id="dialog-description"></p></div><footer><button class="secondary-button" id="dialog-action" hidden></button><button class="primary-button" id="confirm-dialog">${t('知道了', 'OK')}</button></footer></dialog>
 `;
@@ -169,7 +170,9 @@ installInfoTips();
 let prismRipple: PrismRippleController | null = null;
 let prismMascots: PrismMascotsController | null = null;
 prismRipple = mountPrismRipple(document.body);
+prismRipple.setActive(true);
 const mascotSlot = document.querySelector<HTMLElement>('#prism-mascot-slot');
+const mascotDock = document.querySelector<HTMLElement>('#prism-mascot-dock');
 if (mascotSlot) {
   prismMascots = mountPrismMascots(mascotSlot, {
     onPulse: (x, y, strength) => prismRipple?.pulseAt(x, y, strength),
@@ -179,6 +182,8 @@ if (mascotSlot) {
 disposePrism = () => {
   prismRipple?.dispose();
   prismMascots?.dispose();
+  document.body.classList.remove('has-mascot-dock');
+  mascotDock?.remove();
   prismRipple = null;
   prismMascots = null;
 };
@@ -445,8 +450,17 @@ function navigate(page: string, historyMode: 'push' | 'replace' | 'none' = 'push
   document.querySelector<HTMLElement>('#core-view')!.hidden = page !== 'xray';
   document.querySelector<HTMLElement>('#panel-view')!.hidden = page !== 'settings';
   const isHome = page === 'home';
-  prismRipple?.setActive(isHome);
-  prismMascots?.setActive(isHome);
+  prismRipple?.setActive(true);
+  prismMascots?.setActive(true);
+  if (isHome) {
+    if (mascotDock) mascotDock.hidden = true;
+    if (mascotSlot) prismMascots?.attachTo(mascotSlot);
+    document.body.classList.remove('has-mascot-dock');
+  } else if (mascotDock) {
+    mascotDock.hidden = false;
+    prismMascots?.attachTo(mascotDock);
+    document.body.classList.add('has-mascot-dock');
+  }
   if (['inbounds', 'clients'].includes(page)) management?.render(page as 'inbounds' | 'clients');
   if (page === 'xray') xraySettings!.render();
   if (page === 'settings') panelSettings.render();

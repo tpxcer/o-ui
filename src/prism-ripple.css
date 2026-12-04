@@ -16,6 +16,10 @@
   opacity: 1;
 }
 
+.prism-backdrop.is-fullscreen {
+  left: 0;
+}
+
 .prism-horizon-canvas,
 .prism-glyph-canvas {
   position: absolute;

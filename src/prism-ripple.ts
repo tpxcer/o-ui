@@ -295,9 +295,13 @@ export function clampCanvasDpr(cssW: number, cssH: number, rawDpr: number): numb
   return Math.max(0.5, Math.min(safeDpr, bySide, byArea));
 }
 
-export function mountPrismRipple(container: HTMLElement = document.body): PrismRippleController {
+export interface MountRippleOptions {
+  fullscreen?: boolean;
+}
+
+export function mountPrismRipple(container: HTMLElement = document.body, options: MountRippleOptions = {}): PrismRippleController {
   const host = document.createElement('div');
-  host.className = 'prism-backdrop';
+  host.className = options.fullscreen ? 'prism-backdrop is-fullscreen' : 'prism-backdrop';
   host.setAttribute('aria-hidden', 'true');
   const horizonCanvas = document.createElement('canvas');
   horizonCanvas.className = 'prism-horizon-canvas';
@@ -312,11 +316,11 @@ export function mountPrismRipple(container: HTMLElement = document.body): PrismR
     return {
       setActive(active: boolean) {
         host.classList.toggle('is-active', active);
-        document.body.classList.toggle('has-prism-home', active);
+        document.body.classList.toggle('has-prism-backdrop', active);
       },
       refreshTheme() {},
       pulseAt() {},
-      dispose() { host.remove(); document.body.classList.remove('has-prism-home'); },
+      dispose() { host.remove(); document.body.classList.remove('has-prism-backdrop'); },
     };
   }
 
@@ -794,7 +798,7 @@ export function mountPrismRipple(container: HTMLElement = document.body): PrismR
       if (disposed || active === next) return;
       active = next;
       host.classList.toggle('is-active', active);
-      document.body.classList.toggle('has-prism-home', active);
+      document.body.classList.toggle('has-prism-backdrop', active);
       if (active) {
         readThemeTokens();
         layout();
@@ -841,7 +845,7 @@ export function mountPrismRipple(container: HTMLElement = document.body): PrismR
       window.removeEventListener('pointerleave', onPointerLeave);
       document.removeEventListener('visibilitychange', onVisibility);
       reducedMotion?.removeEventListener?.('change', onMotionChange);
-      document.body.classList.remove('has-prism-home');
+      document.body.classList.remove('has-prism-backdrop');
       host.remove();
     },
   };
