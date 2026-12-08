@@ -1,6 +1,7 @@
 import { api, apiURL, APIError, jsonBody } from './api.ts';
 import { escapeHtml as esc } from './workspace.ts';
-import { lang, languageNames, setLang, t, type Lang } from './i18n.ts';
+import { lang, languageNames, locale, setLang, t, type Lang } from './i18n.ts';
+import { getPrismVisualMode, normalizePrismVisualMode, setPrismVisualMode, subscribePrismVisualMode } from './prism-prefs.ts';
 import { settingsToolbar, settingSection, settingRow, toggle, selectControl, textControl } from './settings-ui.ts';
 import { accessURL, generalForm, generalRequest, type GeneralForm, type GeneralStatus } from './panel-access.ts';
 import { subscriptionForm, subscriptionRequest, type SubscriptionForm, type SubscriptionStatus } from './subscription-settings.ts';
@@ -40,7 +41,11 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
   const dialog = document.createElement('dialog');
   dialog.className = 'twofactor-dialog';
   document.body.append(dialog);
-  window.addEventListener('panel-session-expired', () => { if (dialog.open) dialog.close(); });
+  const stopVisualSync = subscribePrismVisualMode(mode => {
+    const select = root.querySelector<HTMLSelectElement>('select[name="prismVisualMode"]');
+    if (select && select.value !== mode) select.value = mode;
+  });
+  window.addEventListener('panel-session-expired', () => { stopVisualSync(); if (dialog.open) dialog.close(); });
 
   const saved = (): Values => ({ general: generalForm(general!), plan: planForm(plan), language: lang, subscription: subscriptionForm(subscription!.data), telegram: telegramForm(telegram!.data) });
   const changed = (key: Section) => Boolean(draft && baseline) && JSON.stringify(draft![key]) !== JSON.stringify(baseline![key]);
@@ -67,6 +72,7 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
       settingRow(t('面板访问路径', 'URI path'), t("以 '/' 开头和结尾，如 /abc123/；/ 为根路径", "Begins and ends with '/', e.g. /abc123/; / is the root"), textControl('path', v.path, t('面板访问路径', 'URI path'), 'maxlength="66"')),
       settingRow(t('会话时长', 'Session duration'), t('保持登录的时长（分钟），对之后的登录生效', 'How long you stay signed in (minutes); applies to new sign-ins'), textControl('sessionMinutes', v.sessionMinutes, t('会话时长', 'Session duration'), 'type="number" min="5" max="43200" inputmode="numeric"')),
       settingRow(t('语言', 'Language'), '', selectControl('language', language, (Object.keys(languageNames) as Lang[]).map(code => [code, languageNames[code]]), t('语言', 'Language'))),
+      settingRow(t('背景字符波与小宠物', 'Backdrop wave & pets'), t('仅保存在当前浏览器并立即生效，不影响服务器配置', 'Saved in this browser only and applied immediately; does not change server settings'), selectControl('prismVisualMode', getPrismVisualMode(), [['full', t('开启（水纹与互动）', 'On (ripples & pets)')], ['static', t('仅静态展示', 'Static only')], ['off', t('关闭', 'Off')]], t('背景字符波与小宠物', 'Backdrop wave & pets'))),
     ].join(''))}${settingSection(t('证书', 'Certificates'), [
       settingRow(t('面板证书公钥文件路径', 'Public key path'), names ? `${t('当前已加载：', 'Loaded now: ')}${names}` : t("填写一个 '/' 开头的绝对路径", "An absolute path beginning with '/'"), textControl('certificateFile', v.certificateFile, t('面板证书公钥文件路径', 'Public key path'), 'maxlength="4096"')),
       settingRow(t('面板证书密钥文件路径', 'Private key path'), t("填写一个 '/' 开头的绝对路径", "An absolute path beginning with '/'"), textControl('keyFile', v.keyFile, t('面板证书密钥文件路径', 'Private key path'), 'maxlength="4096"')),
@@ -109,6 +115,15 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
 
   function telegramTab(v: TelegramForm): string {
     const view = telegram?.data;
+    const sched = telegram?.scheduleStatus;
+    const formatRun = (run: { at: string; ok: boolean; error?: string } | undefined) => {
+      if (!run?.at) return t('尚无定时执行记录', 'No scheduled run recorded yet');
+      const parsed = Date.parse(run.at);
+      const when = Number.isFinite(parsed) ? new Date(parsed).toLocaleString(locale, { hour12: false }) : run.at;
+      return run.ok
+        ? `${t('成功', 'Succeeded')} · ${when}`
+        : `${t('失败', 'Failed')} · ${when}${run.error ? `${t('（', ' (')}${run.error}${t('）', ')')}` : ''}`;
+    };
     const periods: [string, string][] = [['daily', t('日', 'Day')], ['weekly', t('周', 'Week')], ['monthly', t('月', 'Month')]];
     const secret = (name: string, value: string, set: boolean | undefined, label: string) => `<input name="${name}" type="password" value="${esc(value)}" aria-label="${label}" autocomplete="new-password" spellcheck="false" placeholder="${set ? t('已设置，留空保持不变', 'Set; leave empty to keep') : t('未设置', 'Not set')}">`;
     return `<form id="settings-telegram" novalidate>${settingSection(t('Telegram 机器人', 'Telegram bot'), [
@@ -124,7 +139,10 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
       settingRow(t('定时备份', 'Scheduled backup'), t('使用上面的报告时间，周期独立；日：每天，周：周一，月：每月 1 日。未设口令的备份含私钥', 'Uses the report time with an independent period: daily, Mondays or the 1st of each month. Backups without a password contain private keys'), `<div class="telegram-schedule">${toggle('tgBackupEnabled', v.tgBackupEnabled, t('定时备份', 'Scheduled backup'))}${selectControl('tgBackupPeriod', v.tgBackupPeriod, periods, t('备份周期', 'Backup period'))}</div>`),
       settingRow(t('备份加密口令（可选）', 'Backup password (optional)'), t('留空则不加密；长度不限，遗忘则加密备份无法恢复。只写不读', 'Leave empty for unencrypted backups; any length, encrypted backups cannot be restored without it. Write-only'), secret('tgBackupPassword', v.tgBackupPassword, view?.backupPasswordSet, t('备份加密口令', 'Backup password'))),
       view?.backupPasswordSet ? settingRow(t('清除备份口令', 'Clear backup password'), t('打开并保存后清除已设置的口令，之后 Telegram 备份不加密', 'Turn on and save to remove the saved password; Telegram backups are then unencrypted'), toggle('tgClearBackupPassword', v.tgClearBackupPassword, t('清除备份口令', 'Clear backup password'))) : '',
-    ].join(''))}</form>
+    ].join(''))}${settingSection(t('定时执行状态', 'Scheduled run status'), [
+      settingRow(t('最近定时报告', 'Last scheduled report'), t('每日/周/月定时任务最多执行一次，此处展示最近一次执行结果', 'Scheduled runs fire at most once per period; shows the latest outcome'), `<span class="setting-value">${esc(formatRun(sched?.report))}</span>`),
+      settingRow(t('最近定时备份', 'Last scheduled backup'), t('若备份锁忙或网络异常导致跳过/失败，此处会记录原因', 'Records the reason if a scheduled backup was skipped or failed'), `<span class="setting-value">${esc(formatRun(sched?.backup))}</span>`),
+    ].join(''), false)}</form>
     <div class="settings-table-actions"><button type="button" class="secondary-button" id="telegram-test">${t('发送测试消息', 'Send test message')}</button><button type="button" class="secondary-button" id="telegram-report">${t('立即发送报告', 'Send report now')}</button></div>`;
   }
 
@@ -140,11 +158,18 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
       <div role="tabpanel" data-settings-panel="security" ${tab === 'security' ? '' : 'hidden'}>${securityTab()}</div>
       <div role="tabpanel" data-settings-panel="subscription" ${tab === 'subscription' ? '' : 'hidden'}>${subscriptionTab(v.subscription)}</div>
       <div role="tabpanel" data-settings-panel="telegram" ${tab === 'telegram' ? '' : 'hidden'}>${telegramTab(v.telegram)}</div></section>`;
-    root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('#settings-general input, #settings-general select, #settings-subscription input, #settings-subscription textarea, #settings-telegram input, #settings-telegram select, #telegram-test, #telegram-report, #settings-account input, #settings-account button, #settings-twofactor input').forEach(element => { element.disabled = !draft; });
+    root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('#settings-general input, #settings-general select, #settings-subscription input, #settings-subscription textarea, #settings-telegram input, #settings-telegram select, #telegram-test, #telegram-report, #settings-account input, #settings-account button, #settings-twofactor input').forEach(element => {
+      if (element.name === 'prismVisualMode') { element.disabled = false; return; }
+      element.disabled = !draft;
+    });
     status();
   }
 
   function edit(target: HTMLInputElement): void {
+    if (target.name === 'prismVisualMode' && target.closest?.('#settings-general')) {
+      setPrismVisualMode(normalizePrismVisualMode(target.value));
+      return;
+    }
     const section = sections[target.name];
     if (!draft || !section || !target.closest?.('#settings-general, #settings-subscription, #settings-telegram')) return;
     const value = target.type === 'checkbox' ? target.checked : target.value;

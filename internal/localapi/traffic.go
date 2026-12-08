@@ -432,10 +432,11 @@ func registerTraffic(mux *http.ServeMux, rt *Runtime) {
 			return
 		}
 		c, running := rt.engine.Current()
+		now := time.Now()
 		var inbounds any
 		if in := ledger.Inbounds; in != nil {
-			inbounds = map[string]any{"totals": in.Totals, "periods": traffic.CurrentPeriods(*in, time.Now()), "sampledAt": in.SampledAt}
+			inbounds = map[string]any{"totals": in.Totals, "periods": traffic.CurrentPeriods(*in, now), "sampledAt": in.SampledAt}
 		}
-		respond(w, 200, map[string]any{"inbounds": inbounds, "periods": traffic.CurrentPeriods(ledger, time.Now()), "totals": ledger.Totals, "lastOnline": ledger.LastOnline, "sampledAt": ledger.SampledAt, "collecting": running && c.StatsAddress != "", "intervalSeconds": int(trafficInterval.Seconds()), "issue": rt.issue, "incomplete": ledger.Incomplete})
+		respond(w, 200, map[string]any{"serverTime": now, "inbounds": inbounds, "periods": traffic.CurrentPeriods(ledger, now), "totals": ledger.Totals, "lastOnline": ledger.LastOnline, "sampledAt": ledger.SampledAt, "collecting": running && c.StatsAddress != "", "intervalSeconds": int(trafficInterval.Seconds()), "issue": rt.issue, "incomplete": ledger.Incomplete})
 	})
 }

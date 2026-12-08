@@ -156,6 +156,10 @@
   }
 }
 
+.prism-mascots.is-static .prism-habitat {
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .prism-habitat::before {
     animation: none;

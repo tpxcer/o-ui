@@ -2,11 +2,13 @@
 // 像素语法对齐 tpxcer/obsidian-prism（PX = 3 块状像素、零黑描边、1x2 竖瞳、暗部色 's'、离散 100ms 动画节拍）。
 import './prism-mascots.css';
 import { t } from './i18n.ts';
+import type { PrismVisualMode } from './prism-prefs.ts';
 
 export type MascotMood = 'running' | 'stopped' | 'error' | 'demo' | 'unknown';
 
 export interface PrismMascotsController {
   setActive(active: boolean): void;
+  setVisualMode(mode: PrismVisualMode): void;
   setMood(mood: MascotMood): void;
   attachTo(target: HTMLElement): void;
   refreshTheme(): void;
@@ -15,6 +17,7 @@ export interface PrismMascotsController {
 
 export interface MountMascotsOptions {
   onPulse?: (clientX: number, clientY: number, strength?: number) => void;
+  visualMode?: PrismVisualMode;
 }
 
 const PX = 3;
@@ -292,7 +295,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   const catCtx = catCanvas.getContext('2d');
   if (!habCtx || !clawdCtx || !catCtx) {
     slot.replaceChildren();
-    return { setActive() {}, setMood() {}, attachTo() {}, refreshTheme() {}, dispose() {} };
+    return { setActive() {}, setVisualMode() {}, setMood() {}, attachTo() {}, refreshTheme() {}, dispose() {} };
   }
 
   stage.append(habWrap, clawdBtn, catBtn);
@@ -300,6 +303,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
 
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   let active = true;
+  let visualMode: PrismVisualMode = options.visualMode ?? 'full';
   let disposed = false;
   let mood: MascotMood = 'demo';
   let timer = 0;
@@ -348,7 +352,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   function render(): void {
     if (disposed || !habCtx || !clawdCtx || !catCtx) return;
     const now = performance.now();
-    const still = Boolean(reducedMotion?.matches);
+    const still = isStill();
     const dark = isDark();
     const shadowAlpha = dark ? 'rgba(0, 0, 0, 0.42)' : 'rgba(15, 23, 42, 0.18)';
     CLAWD_PAL.h = shadowAlpha;
@@ -520,8 +524,12 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
     }
   }
 
+  function isStill(): boolean {
+    return visualMode === 'static' || Boolean(reducedMotion?.matches);
+  }
+
   function startTimer(): void {
-    if (disposed || !active || document.hidden || reducedMotion?.matches) return;
+    if (disposed || !active || visualMode === 'off' || document.hidden || isStill()) return;
     if (!timer) {
       timer = window.setInterval(() => {
         tick += 1;
@@ -537,8 +545,30 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
     }
   }
 
+  function syncVisibility(): void {
+    const visible = active && visualMode !== 'off';
+    stage.hidden = !visible;
+    stage.classList.toggle('is-static', isStill());
+    if (!visible) {
+      stopTimer();
+      return;
+    }
+    if (isStill()) {
+      stopTimer();
+      clawdHappyUntil = 0;
+      catHappyUntil = 0;
+      rainbowUntil = 0;
+      stackUntil = 0;
+      lookDir = 0;
+      render();
+      return;
+    }
+    render();
+    startTimer();
+  }
+
   const onPointerMove = (event: PointerEvent) => {
-    if (!active || disposed || reducedMotion?.matches) return;
+    if (!active || disposed || visualMode === 'off' || isStill()) return;
     const rect = stage.getBoundingClientRect();
     if (rect.width <= 0) return;
     const cx = rect.left + rect.width * 0.5;
@@ -548,12 +578,14 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   };
 
   clawdBtn.addEventListener('click', () => {
+    if (isStill()) return;
     clawdHappyUntil = performance.now() + 2400;
     emitPulse(clawdBtn, 1.35);
     render();
   });
 
   clawdBtn.addEventListener('dblclick', () => {
+    if (isStill()) return;
     const now = performance.now();
     stackUntil = now + 5500;
     clawdHappyUntil = now + 1800;
@@ -563,6 +595,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   });
 
   catBtn.addEventListener('click', () => {
+    if (isStill()) return;
     const now = performance.now();
     catHappyUntil = now + 2400;
     catClicks = catClicks.filter(ts => now - ts < 1600);
@@ -578,6 +611,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   });
 
   catBtn.addEventListener('dblclick', () => {
+    if (isStill()) return;
     const now = performance.now();
     stackUntil = now + 5500;
     rainbowUntil = now + 6000;
@@ -594,9 +628,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   };
 
   const onMotionChange = () => {
-    stopTimer();
-    render();
-    startTimer();
+    syncVisibility();
   };
 
   const onResize = () => {
@@ -614,8 +646,7 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
   reducedMotion?.addEventListener?.('change', onMotionChange);
 
   resizeAll();
-  render();
-  startTimer();
+  syncVisibility();
 
   return {
     setActive(next: boolean) {
@@ -624,25 +655,27 @@ export function mountPrismMascots(slot: HTMLElement, options: MountMascotsOption
       if (active) {
         const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
         if (nextDpr !== dpr) resizeAll();
-        render();
-        startTimer();
-      } else {
-        stopTimer();
       }
+      syncVisibility();
+    },
+    setVisualMode(next: PrismVisualMode) {
+      if (disposed || visualMode === next) return;
+      visualMode = next;
+      syncVisibility();
     },
     setMood(next: MascotMood) {
       if (disposed || mood === next) return;
       mood = next;
-      if (active) render();
+      if (active && visualMode !== 'off') render();
     },
     attachTo(target: HTMLElement) {
       if (disposed || stage.parentElement === target) return;
       target.replaceChildren(stage);
-      if (active) render();
+      if (active && visualMode !== 'off') render();
     },
     refreshTheme() {
       if (disposed) return;
-      render();
+      if (visualMode !== 'off') render();
     },
     dispose() {
       disposed = true;

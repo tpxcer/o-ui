@@ -4,6 +4,7 @@ import './auth.css';
 import { languageButton, t } from './i18n.ts';
 import { mountPrismRipple, type PrismRippleController } from './prism-ripple.ts';
 import { mountPrismMascots, type PrismMascotsController } from './prism-mascots.ts';
+import { getPrismVisualMode, subscribePrismVisualMode } from './prism-prefs.ts';
 
 interface AuthStatus { initialized: boolean; authenticated: boolean; username: string; twoFactor?: boolean }
 
@@ -42,9 +43,16 @@ export function requireLogin(): Promise<boolean> {
   return new Promise(resolve => {
     let authRipple: PrismRippleController | null = null;
     let authMascots: PrismMascotsController | null = null;
+    let visualMode = getPrismVisualMode();
     const stopThemeSync = syncSavedTheme(() => {
       authRipple?.refreshTheme();
       authMascots?.refreshTheme();
+    });
+    const stopVisualSub = subscribePrismVisualMode(mode => {
+      visualMode = mode;
+      authRipple?.setVisualMode(mode);
+      authMascots?.setVisualMode(mode);
+      mascotSlot.hidden = mode === 'off';
     });
     // 先读登录状态，确认未登录或连不上时才显示登录页；已登录（如刚登录或升级后刷新）直接进入面板，不闪现“正在读取登录状态”。
     const root = document.createElement('section');
@@ -57,6 +65,7 @@ export function requireLogin(): Promise<boolean> {
     content.append(mascotSlot, cardHost);
     root.append(content);
     const stopVisuals = () => {
+      stopVisualSub();
       authRipple?.dispose();
       authMascots?.dispose();
       authRipple = null;
@@ -68,9 +77,11 @@ export function requireLogin(): Promise<boolean> {
     function paint(): void {
       if (!root.isConnected) {
         document.body.append(root);
-        authRipple = mountPrismRipple(root, { fullscreen: true });
+        mascotSlot.hidden = visualMode === 'off';
+        authRipple = mountPrismRipple(root, { fullscreen: true, visualMode });
         authRipple.setActive(true);
         authMascots = mountPrismMascots(mascotSlot, {
+          visualMode,
           onPulse: (x, y, strength) => authRipple?.pulseAt(x, y, strength),
         });
       }

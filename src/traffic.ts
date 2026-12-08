@@ -18,6 +18,7 @@ export interface PeriodTraffic {
   totals: Record<string, { uplink: string; downlink: string }>;
 }
 export interface TrafficSnapshot {
+  serverTime?: string;
   inbounds?: Pick<TrafficSnapshot, 'totals' | 'periods' | 'sampledAt'> | null;
   totals: Record<string, { uplink: string; downlink: string }>;
   periods?: Partial<Record<Exclude<TrafficPeriod, 'total'>, PeriodTraffic>> | null;
@@ -54,7 +55,8 @@ export function trafficStatus(snapshot: TrafficSnapshot | null, error = '', now 
   if (error) return `${t('流量读取失败：', 'Traffic read failed: ')}${error}${t('；保留上次累计，不视为零用量。', '; previous totals are kept and not treated as zero usage.')}`;
   if (!snapshot) return t('正在读取真实流量累计…', 'Reading traffic totals…');
   const sampled = snapshot.sampledAt ? Date.parse(snapshot.sampledAt) : NaN;
-  const state = snapshot.collecting ? Number.isFinite(sampled) && now - sampled <= 10_000 ? t('正在采集', 'Collecting') : t('采样已过旧', 'Sample is stale') : t('未采集（核心停止或统计关闭）', 'Not collected (core stopped or statistics off)');
+  const age = now - sampled;
+  const state = snapshot.collecting ? Number.isFinite(age) && age >= -5_000 && age <= 10_000 ? t('正在采集', 'Collecting') : t('采样已过旧', 'Sample is stale') : t('未采集（核心停止或统计关闭）', 'Not collected (core stopped or statistics off)');
   return `${state} · ${Number.isFinite(sampled) ? `${t('最后采样', 'Last sample')} ${new Date(sampled).toLocaleString(locale)}` : t('尚无采样', 'No samples yet')}${snapshot.issue ? ` · ${snapshot.issue}` : ''}${snapshot.incomplete ? t(' · 历史存在未知尾流，累计可能不完整', ' · history has unmeasured traffic, totals may be incomplete') : ''}`;
 }
 
@@ -64,7 +66,8 @@ export function trafficChip(snapshot: TrafficSnapshot | null, error = '', now = 
   if (!snapshot) return [t('正在读取流量', 'Reading traffic'), 'muted'];
   if (!snapshot.collecting) return [t('流量未采集', 'Traffic not collected'), 'muted'];
   const sampled = snapshot.sampledAt ? Date.parse(snapshot.sampledAt) : NaN;
-  if (!Number.isFinite(sampled) || now - sampled > 10_000) return [t('流量采样过旧', 'Traffic sample stale'), 'warn'];
+  const age = now - sampled;
+  if (!Number.isFinite(age) || age < -5_000 || age > 10_000) return [t('流量采样过旧', 'Traffic sample stale'), 'warn'];
   return [t('流量采集中', 'Collecting traffic'), snapshot.issue || snapshot.incomplete ? 'warn' : 'good'];
 }
 
@@ -91,6 +94,7 @@ export function trafficSpeedVisible(online: boolean, rate?: { up: number; down: 
 
 // 相对时间：刚刚、N分钟前、N小时前、N天前。
 export function relativeTime(at: number, now = Date.now()): string {
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return '—';
   const minutes = Math.floor(Math.max(0, now - at) / 60000);
   if (minutes < 1) return t('刚刚', 'just now');
   if (minutes < 60) return `${minutes} ${t('分钟前', 'min ago')}`;

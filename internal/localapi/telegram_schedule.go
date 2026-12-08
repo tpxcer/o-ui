@@ -5,11 +5,66 @@ import (
 	"encoding/json"
 	"html"
 	"independent-panel/internal/i18n"
+	"independent-panel/internal/store"
 	"net"
 	"os"
 	"strings"
 	"time"
 )
+
+type telegramScheduleRun struct {
+	At    time.Time `json:"at"`
+	OK    bool      `json:"ok"`
+	Error string    `json:"error,omitempty"`
+}
+
+type telegramScheduleStatus struct {
+	Report *telegramScheduleRun `json:"report,omitempty"`
+	Backup *telegramScheduleRun `json:"backup,omitempty"`
+}
+
+func readTelegramScheduleStatus(ctx context.Context, state *store.Store) telegramScheduleStatus {
+	var status telegramScheduleStatus
+	if state == nil {
+		return status
+	}
+	doc, err := state.ReadDocument(ctx, "telegram-schedule-status")
+	if err != nil || len(doc.Data) == 0 || string(doc.Data) == "null" {
+		return status
+	}
+	_ = json.Unmarshal(doc.Data, &status)
+	return status
+}
+
+func (rt *Runtime) recordTelegramScheduleStatus(kind string, at time.Time, ok bool, errText string) {
+	if rt == nil || rt.state == nil {
+		return
+	}
+	// 使用独立有界超时上下文，避免停机取消调度 ctx 时丢失刚完成/刚跳过的执行记录。
+	writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	doc, err := rt.state.ReadDocument(writeCtx, "telegram-schedule-status")
+	if err != nil {
+		return
+	}
+	var status telegramScheduleStatus
+	if len(doc.Data) > 0 && string(doc.Data) != "null" {
+		_ = json.Unmarshal(doc.Data, &status)
+	}
+	entry := &telegramScheduleRun{At: at, OK: ok, Error: strings.TrimSpace(errText)}
+	if kind == "report" {
+		status.Report = entry
+	} else if kind == "backup" {
+		status.Backup = entry
+	} else {
+		return
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		return
+	}
+	_, _ = rt.state.SaveDocument(writeCtx, "telegram-schedule-status", doc.Revision, data)
+}
 
 func telegramPeriod(period string) string {
 	if period == "" {
@@ -62,10 +117,12 @@ func (rt *Runtime) sendScheduledTelegram(ctx context.Context, s telegramSettings
 		return
 	}
 	if telegramDue(s.ReportPeriod, now) && rt.claimTelegramSchedule(ctx, "report", now) {
-		rt.sendTelegramReport(ctx, s, now)
+		ok, errText := rt.sendTelegramReport(ctx, s, now)
+		rt.recordTelegramScheduleStatus("report", now, ok, errText)
 	}
 	if s.BackupEnabled && telegramDue(s.BackupPeriod, now) && rt.claimTelegramSchedule(ctx, "backup", now) {
-		rt.sendTelegramBackup(ctx, s, now)
+		ok, errText := rt.sendTelegramBackup(ctx, s, now)
+		rt.recordTelegramScheduleStatus("backup", now, ok, errText)
 	}
 }
 

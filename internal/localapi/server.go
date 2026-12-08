@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"independent-panel/internal/core"
+	"independent-panel/internal/engine"
 	"independent-panel/internal/i18n"
 	"independent-panel/internal/monitor"
 	"independent-panel/internal/store"
@@ -80,7 +81,10 @@ func handler(manager *core.Manager, state *store.Store, dist string, hosts []str
 			respond(w, 503, map[string]string{"error": i18n.T("核心指标采集尚未启动", "Core metrics sampling is not running")})
 			return
 		}
-		respond(w, 200, rt.metrics.Snapshot())
+		respond(w, 200, struct {
+			engine.Metrics
+			ServerTime time.Time `json:"serverTime"`
+		}{rt.metrics.Snapshot(), time.Now()})
 	})
 	mux.HandleFunc("GET /api/system/status", func(w http.ResponseWriter, r *http.Request) {
 		if rt == nil || rt.monitor == nil {
@@ -97,10 +101,11 @@ func handler(manager *core.Manager, state *store.Store, dist string, hosts []str
 		snapshot.Network, snapshot.History = rt.business.network()
 		respond(w, 200, struct {
 			monitor.Snapshot
+			ServerTime  time.Time        `json:"serverTime"`
 			Interfaces  []string         `json:"interfaces"`
 			HostNetwork *monitor.Network `json:"hostNetwork"`
 			HostHistory []monitor.Point  `json:"hostHistory"`
-		}{snapshot, interfaces, host, hostHistory})
+		}{snapshot, time.Now(), interfaces, host, hostHistory})
 	})
 	mux.HandleFunc("GET /api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		initialized, err := state.Initialized(r.Context())

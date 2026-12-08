@@ -46,6 +46,16 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   let orderSaving = false, sortable: Sortable | null = null;
   let search = '', filter = 'all', inboundFilter = '';
   let traffic: TrafficSnapshot | null = null, trafficError = '', trafficLoading = false;
+  let ipLoading = false, metaLoading = false;
+  let ipMutationGen = 0, notifyMutationGen = 0;
+  let trafficClockOffset = 0;
+  let lastSubSyncAt = 0, lastNotifySyncAt = 0;
+  const syncTrafficClock = (serverTime?: string) => {
+    if (!serverTime) return;
+    const parsed = Date.parse(serverTime);
+    if (Number.isFinite(parsed)) trafficClockOffset = parsed - Date.now();
+  };
+  const serverNow = () => Date.now() + trafficClockOffset;
   type IPBan = { ip: string; until: string; manual?: boolean; permanent?: boolean; port?: number; protocol?: string };
   type IPLimitView = { enforced: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[] }> };
   let ipView: IPLimitView | null = null;
@@ -451,6 +461,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         submitting = false; busy = false; pendingNotice = ''; renderList(); updateApplicationStatus();
       }
       if (saved) {
+        ipMutationGen++;
         try { ipView = await api<IPLimitView>('runtime/iplimit'); }
         catch { ready = false; message += t(' IP 状态读取失败，请刷新状态。', ' IP status could not be read; refresh the status.'); }
       }
@@ -462,6 +473,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       try {
         const next = await api<IPLimitView>('runtime/iplimit');
         if (!current()) return;
+        ipMutationGen++;
         ipView = next; clockOffset = Date.parse(next.serverTime) - Date.now(); if (!Number.isFinite(clockOffset)) clockOffset = 0;
         ready = true; message = '';
       } catch (reason) { if (!current()) return; failed = true; message = (reason as Error).message; }
@@ -474,6 +486,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       try {
         const result = await api<IPLimitView>(`runtime/iplimit/${action}`, jsonBody('POST', request));
         if (!current()) return;
+        ipMutationGen++;
         ipView = result; selected = ''; message = action === 'ban' ? t('封禁已生效。', 'Ban applied.') : t('已取消封禁，恢复正常状态。', 'Ban removed; normal status restored.');
       } catch (reason) { if (!current()) return; ready = false; failed = true; message = (reason as Error).message + t(' 请刷新状态后再操作。', ' Refresh the status before trying again.'); }
       finally { if (current()) { busy = false; render(); } }
@@ -553,7 +566,9 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     button.setAttribute('aria-busy', 'true');
     try {
       const view = await api<{ clients: string[]; botEnabled: boolean }>('panel/telegram/notify', jsonBody('PUT', { clientId: id, enabled }));
+      notifyMutationGen++;
       notifyView = { clients: new Set(view.clients), botEnabled: view.botEnabled };
+      lastNotifySyncAt = Date.now();
       announce(`${enabled ? t('已开启 ', 'TG alerts on for ') : t('已关闭 ', 'TG alerts off for ')}${name}${t(' 的 TG 上线通知', '')}${enabled && !view.botEnabled ? t('（Telegram 机器人未启用，暂不发送）', ' (the Telegram bot is off, so nothing is sent yet)') : ''}`);
     } catch (reason) { announce((reason as Error).message); }
     finally {
@@ -569,10 +584,12 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     return `<button class="text-button" data-op="iplimit" data-id="${esc(item.id)}">${online} / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}</button>${banned ? `<small class="table-secondary danger-text">${t('已封禁 ', 'Banned ')}${banned}</small>` : ''}`;
   };
   const rowActions = (item: Client | Inbound, type: 'inbound' | 'client') => `<div class="row-actions">${type === 'client' && persistent ? `<button class="icon-button" data-op="connection" data-id="${esc(item.id)}" aria-label="${t('连接信息', 'Connection info')} ${esc(item.name)}" title="${t('连接信息', 'Connection info')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('qr-code')}</button>` : ''}<button class="icon-button" data-op="edit-${type}" data-id="${esc(item.id)}" aria-label="${type === 'inbound' ? t('编辑入站', 'Edit inbound') : t('编辑客户端', 'Edit client')} ${esc(item.name)}" title="${t('编辑', 'Edit')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('pencil')}</button>${type === 'inbound' ? `<button class="icon-button power-toggle${item.enabled ? ' is-on' : ''}" data-op="toggle-${type}" data-id="${esc(item.id)}" aria-pressed="${item.enabled}" aria-label="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')} ${esc(item.name)}" title="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('power')}</button>` : ''}<button class="icon-button danger-icon" data-op="delete-${type}" data-id="${esc(item.id)}" aria-label="${type === 'inbound' ? t('删除入站', 'Delete inbound') : t('删除客户端', 'Delete client')} ${esc(item.name)}" title="${t('删除', 'Delete')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('trash-2')}</button></div>`;
-  // OUI的在线判定：启用且最近2分钟内有流量；核心未采集时一律离线。
+  // OUI的在线判定：启用且最近2分钟内有流量；核心未采集时一律离线；以服务器校准时间消除时钟偏差并拒绝对未来时间戳的误判。
   const isOnline = (item: Client) => {
-    const at = traffic?.lastOnline?.[item.id];
-    return clientStatus(viewClient(item), clientInbounds(state, item)) === t('可用', 'Available') && persistent && !!at && !!traffic?.collecting && !trafficError && !!traffic.sampledAt && Date.now() - Date.parse(traffic.sampledAt) <= 10_000 && Date.now() - Date.parse(at) <= onlineWindowMs;
+    const at = traffic?.lastOnline?.[item.id], now = serverNow();
+    if (!at || !traffic?.collecting || trafficError || !traffic.sampledAt) return false;
+    const sampleAge = now - Date.parse(traffic.sampledAt), lastAge = now - Date.parse(at);
+    return clientStatus(viewClient(item), clientInbounds(state, item), now) === t('可用', 'Available') && persistent && Number.isFinite(sampleAge) && sampleAge >= -5_000 && sampleAge <= 10_000 && Number.isFinite(lastAge) && lastAge >= -5_000 && lastAge <= onlineWindowMs;
   };
   // 入站状态点：停用灰色，启用绿色；有关联客户端在线时加心跳动画。
   const inboundDot = (item: Inbound) => {
@@ -589,11 +606,16 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   };
   // 实时速度只在在线时跟在“在线”标记下面，流量列只放用量与额度，行高更整齐。
   const lastOnlineCell = (item: Client) => {
-    const at = traffic?.lastOnline?.[item.id];
-    const rate = persistent && traffic?.collecting && !trafficError && traffic.sampledAt && Date.now() - Date.parse(traffic.sampledAt) <= 10_000 ? speeds[item.id] : undefined;
+    const at = traffic?.lastOnline?.[item.id], now = serverNow();
+    const sampleAge = traffic?.sampledAt ? now - Date.parse(traffic.sampledAt) : NaN;
+    const rate = persistent && traffic?.collecting && !trafficError && Number.isFinite(sampleAge) && sampleAge >= -5_000 && sampleAge <= 10_000 ? speeds[item.id] : undefined;
     if (isOnline(item)) return `<span class="status-badge is-online"><b></b>${t('在线', 'Online')}</span>${trafficSpeedVisible(true, rate) ? `<small class="table-secondary speed-pair"><span class="speed-up" title="${t('上传', 'Upload')}">↑ ${formatBytes(rate!.up)}/s</span><span class="speed-down" title="${t('下载', 'Download')}">↓ ${formatBytes(rate!.down)}/s</span></small>` : ''}`;
-    return at ? `<span class="date-value" title="${esc(new Date(at).toLocaleString(locale))}">${t(`${relativeTime(Date.parse(at))}上线过`, `Last online ${relativeTime(Date.parse(at))}`)}</span>` : `<span class="date-value muted-text">${persistent ? t('从未上线', 'Never online') : '—'}</span>`;
+    const parsedAt = at ? Date.parse(at) : NaN;
+    return Number.isFinite(parsedAt) ? `<span class="date-value" title="${esc(new Date(parsedAt).toLocaleString(locale))}">${t(`${relativeTime(parsedAt, now)}上线过`, `Last online ${relativeTime(parsedAt, now)}`)}</span>` : `<span class="date-value muted-text">${persistent ? t('从未上线', 'Never online') : '—'}</span>`;
   };
+  const expiryCell = (item: Client, now: number) => item.expiresAt === null
+    ? `<span class="date-value">${t('永不过期', 'Never expires')}</span>`
+    : `<span class="date-value${item.expiresAt <= now ? ' danger-text' : item.expiresAt - now <= 7 * 86400000 ? ' warning-text' : ''}">${expiryLeft(item.expiresAt, now)}</span><small class="table-secondary">${chineseDate(item.expiresAt)}</small>`;
   const inboundTraffic = (id: string) => {
     const trafficPeriod = inboundTrafficPeriod(state.inbounds.find(inbound => inbound.id === id));
     const snapshot = traffic?.inbounds ? { ...traffic, ...traffic.inbounds } : null;
@@ -640,7 +662,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     const query = search.trim().toLocaleLowerCase();
     const contains = (text: string) => text.toLocaleLowerCase().includes(query);
     const inboundRows = orderedRecords(state.inbounds, orders.inbounds.data).filter(item => contains(`${item.name} ${presets[item.preset].label} ${item.port}`) && (filter === 'all' || item.enabled === (filter === 'enabled')));
-    const now = Date.now();
+    const now = serverNow();
     const clientRows = orderedRecords(state.clients, orders.clients.data).filter(item => {
       const inbound = clientInbounds(state, item);
       return contains(`${item.name} ${inbound.map(item => item.name).join(' ')}`) && (!inboundFilter || clientInboundIds(item).includes(inboundFilter)) && (filter === 'all' || (filter === 'available' ? clientStatus(viewClient(item), inbound, now) === t('可用', 'Available') : clientStatus(viewClient(item), inbound, now) !== t('可用', 'Available')));
@@ -663,7 +685,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
           <td data-label="${t('最近上线', 'Last online')}" data-client-last>${lastOnlineCell(item)}</td>
           <td data-label="${t('流量', 'Traffic')}" data-client-traffic>${trafficCell(item)}</td>
           <td data-label="${t('IP / 订阅', 'IP / subscription')}" data-client-ip>${ipCell(item)}<small class="table-secondary">${subscriptionLabel(item)}</small></td>
-          <td data-label="${t('到期', 'Expiry')}">${item.expiresAt === null ? `<span class="date-value">${t('永不过期', 'Never expires')}</span>` : `<span class="date-value${item.expiresAt <= now ? ' danger-text' : item.expiresAt - now <= 7 * 86400000 ? ' warning-text' : ''}">${expiryLeft(item.expiresAt, now)}</span><small class="table-secondary">${chineseDate(item.expiresAt)}</small>`}</td>${persistent ? `<td data-label="${t('TG 上线通知', 'TG online alerts')}" data-client-notify>${notifyCell(item)}</td>` : ''}<td data-label="${t('操作', 'Actions')}">${rowActions(item, 'client')}</td></tr>`;
+          <td data-label="${t('到期', 'Expiry')}" data-client-expiry>${expiryCell(item, now)}</td>${persistent ? `<td data-label="${t('TG 上线通知', 'TG online alerts')}" data-client-notify>${notifyCell(item)}</td>` : ''}<td data-label="${t('操作', 'Actions')}">${rowActions(item, 'client')}</td></tr>`;
       }).join('')}</tbody></table>` : (page === 'inbounds' ? state.inbounds : state.clients).length === 0 ? `<div class="empty-state">${icon(page === 'inbounds' ? 'log-in' : 'users')}<h2>${page === 'inbounds' ? t('还没有入站', 'No inbounds yet') : t('还没有客户端', 'No clients yet')}</h2><p>${page === 'inbounds' ? t('用右上角的“添加入站”或“一键创建”开始。', 'Start with Add inbound or Quick create at the top right.') : t('先创建入站，再为它添加客户端。', 'Create an inbound first, then add clients to it.')}</p></div>`
       : `<div class="empty-state">${icon('search')}<h2>${page === 'inbounds' ? t('没有匹配的入站', 'No matching inbounds') : t('没有匹配的客户端', 'No matching clients')}</h2><p>${t('试试其他关键词或清除筛选。', 'Try other keywords or clear the filters.')}</p><button class="secondary-button" data-clear>${t('清除搜索与筛选', 'Clear search and filters')}</button></div>`;
     updateSelection();
@@ -719,14 +741,15 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     void saveOrder(page, ids, button.dataset.reorder!);
   });
   function renderList(): void {
-    const available = state.clients.filter(item => clientStatus(viewClient(item), clientInbounds(state, item)) === t('可用', 'Available')).length;
+    const now = serverNow();
+    const available = state.clients.filter(item => clientStatus(viewClient(item), clientInbounds(state, item), now) === t('可用', 'Available')).length;
     root.innerHTML = `<header class="page-heading"><div><h1 class="page-title" tabindex="-1">${page === 'inbounds' ? t('入站列表', 'Inbounds') : t('客户端', 'Clients')}</h1><p>${page === 'inbounds' ? t('创建和管理入站，保存后立即生效。', 'Create and manage inbounds; changes apply as soon as you save.') : persistent ? t('管理客户端，查看累计流量与到期时间。', 'Manage clients and view traffic totals and expiry.') : t('管理客户端演示数据与到期时间。', 'Manage demo client data and expiry.')}</p></div>${page === 'inbounds' && persistent ? `<div class="create-actions"><button class="primary-button create-button" data-create ${!loaded || loading || reloadRequired ? 'disabled' : ''}>${icon('plus')}${t('添加入站', 'Add inbound')}</button><div class="quick-create"><button class="secondary-button" data-quick-toggle aria-haspopup="menu" aria-expanded="false" ${!loaded || loading || submitting || reloadRequired ? 'disabled' : ''}>${icon('zap')}${t('一键创建', 'Quick create')}</button><div class="quick-menu" role="menu" hidden>${(Object.keys(quickLabels) as Preset[]).map(key => `<button type="button" role="menuitem" data-quick-preset="${key}">${quickLabels[key]}</button>`).join('')}</div></div></div>` : `<button class="primary-button create-button" data-create ${!loaded || loading || reloadRequired ? 'disabled' : ''}>${icon('plus')}${page === 'inbounds' ? t('一键创建', 'Quick create') : t('添加客户端', 'Add client')}</button>`}</header>
       ${loading ? t('<p class="core-message" role="status">正在读取独立数据库…</p>', '<p class="core-message" role="status">Reading the database…</p>') : loadError ? `<p class="form-error" role="alert">${esc(loadError)}</p>` : ''}
       <p class="form-error" role="alert" id="firewall-read-error" ${firewallError ? '' : 'hidden'}>${esc(firewallError)}</p>
       <div id="firewall-maintenance" class="firewall-maintenance" hidden></div>
       ${reloadRequired ? t('<p class="form-error" role="alert">保存失败或结果未确认，当前列表可能已过期；请重新读取草稿后再修改，不会自动覆盖最新数据。</p>', '<p class="form-error" role="alert">The save failed or was not confirmed, so this list may be stale. Reload the draft before editing; the latest data is never overwritten automatically.</p>') : ''}
-      <div class="workspace-bar"><div class="workspace-summary"><span>${t('入站', 'Inbounds')} <strong>${state.inbounds.length}</strong></span><span>${t('客户端', 'Clients')} <strong>${state.clients.length}</strong></span><span>${persistent ? t('可用', 'Available') : t('演示可用', 'Demo available')} <strong>${available}</strong></span></div>${persistent ? `<div class="workspace-actions"><button class="icon-button bordered" data-reload title="${t('从服务器重新读取列表（别处修改过时使用）', 'Reload the list from the server (after changes elsewhere)')}" aria-label="${t('刷新', 'Refresh')}" ${loading || submitting ? 'disabled' : ''}>${icon('refresh-cw')}</button></div>` : ''}</div>
-      ${persistent ? `<div class="workspace-status info-tip-host"><span class="status-badge" id="workspace-application-chip" role="status"></span><span class="status-badge" id="traffic-chip"></span>${infoTip(`<span id="workspace-application-status" role="status"></span><span id="traffic-status">${esc(trafficStatus(traffic, trafficError))}</span><span>${t('流量约每2秒统计一次；客户端到期或用尽额度时会自动停用。', 'Traffic is counted about every 2 seconds; clients stop working automatically when they expire or run out of quota.')}</span>`, t('状态详情', 'Status details'))}</div>` : ''}
+      <div class="workspace-bar"><div class="workspace-summary"><span>${t('入站', 'Inbounds')} <strong>${state.inbounds.length}</strong></span><span>${t('客户端', 'Clients')} <strong>${state.clients.length}</strong></span><span>${persistent ? t('可用', 'Available') : t('演示可用', 'Demo available')} <strong data-available-count>${available}</strong></span></div>${persistent ? `<div class="workspace-actions"><button class="icon-button bordered" data-reload title="${t('从服务器重新读取列表（别处修改过时使用）', 'Reload the list from the server (after changes elsewhere)')}" aria-label="${t('刷新', 'Refresh')}" ${loading || submitting ? 'disabled' : ''}>${icon('refresh-cw')}</button></div>` : ''}</div>
+      ${persistent ? `<div class="workspace-status info-tip-host"><span class="status-badge" id="workspace-application-chip" role="status"></span><span class="status-badge" id="traffic-chip"></span>${infoTip(`<span id="workspace-application-status" role="status"></span><span id="traffic-status">${esc(trafficStatus(traffic, trafficError, serverNow()))}</span><span>${t('流量约每2秒统计一次；客户端到期或用尽额度时会自动停用。', 'Traffic is counted about every 2 seconds; clients stop working automatically when they expire or run out of quota.')}</span>`, t('状态详情', 'Status details'))}</div>` : ''}
       <section class="card list-card" aria-label="${page === 'inbounds' ? t('入站管理', 'Inbound management') : t('客户端管理', 'Client management')}"><div class="list-toolbar"><label class="search-box">${icon('search')}<span class="sr-only">${page === 'inbounds' ? t('搜索入站', 'Search inbounds') : t('搜索客户端', 'Search clients')}</span><input type="search" id="workspace-search" value="${esc(search)}" placeholder="${page === 'inbounds' ? t('搜索名称、类型或端口', 'Search name, type or port') : t('搜索客户端或入站名称', 'Search client or inbound name')}" autocomplete="off"></label>
         <label class="filter-control"><span class="sr-only">${t('筛选状态', 'Filter by status')}</span><select id="status-filter">${(page === 'inbounds' ? [['all', t('全部状态', 'All states')], ['enabled', t('已启用', 'Enabled')], ['disabled', t('已停用', 'Disabled')]] : [['all', t('全部状态', 'All states')], ['available', persistent ? t('可用', 'Available') : t('演示可用', 'Demo available')], ['unavailable', persistent ? t('不可用', 'Unavailable') : t('演示不可用', 'Demo unavailable')]]).map(([value, label]) => `<option value="${value}"${value === filter ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
         ${page === 'clients' ? `<label class="filter-control inbound-filter"><span class="sr-only">${t('筛选关联入站', 'Filter by linked inbound')}</span><select id="inbound-filter"><option value="">${t('全部入站', 'All inbounds')}</option>${state.inbounds.map(item => `<option value="${esc(item.id)}"${item.id === inboundFilter ? ' selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label>` : ''}<button type="button" class="danger-button is-solid" data-delete-selected hidden>${icon('trash-2')}<span></span></button><span id="result-count" class="result-count" aria-live="polite"></span></div><div id="list-content"></div>
@@ -746,7 +769,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     // 短标签只在变化时重写，避免每秒刷新打扰读屏。
     const [chipText, tone]: [string, StatusTone] = loading ? [t('读取中', 'Loading'), 'muted'] : !loaded ? [t('未读取', 'Not loaded'), 'muted'] : submitting ? [t('保存中', 'Saving'), 'muted'] : reloadRequired ? [t('需重新读取', 'Reload needed'), 'bad'] : workspaceStatusChip(persistent, revision, runtime, runtimeAt);
     paintChip(root.querySelector('#workspace-application-chip'), [chipText, tone]);
-    paintChip(root.querySelector('#traffic-chip'), trafficChip(traffic, trafficError));
+    paintChip(root.querySelector('#traffic-chip'), trafficChip(traffic, trafficError, serverNow()));
   }
   function paintChip(chip: HTMLElement | null, [text, tone]: [string, StatusTone]): void {
     if (chip && (chip.textContent !== text || chip.className !== `status-badge is-${tone}`)) { chip.className = `status-badge is-${tone}`; chip.innerHTML = `<b></b>${esc(text)}`; }
@@ -868,12 +891,93 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       announce(reason instanceof Error ? reason.message : t('撤销失败，记录已保留。', 'Removal failed; the record is kept.'));
     } finally { firewallBusy = ''; renderFirewall(); }
   }
+  function patchClientView(): void {
+    const now = serverNow();
+    const availEl = root.querySelector<HTMLElement>('[data-available-count]');
+    if (availEl) {
+      const available = state.clients.filter(item => clientStatus(viewClient(item), clientInbounds(state, item), now) === t('可用', 'Available')).length;
+      if (availEl.textContent !== String(available)) availEl.textContent = String(available);
+    }
+    const renderedClients = [...root.querySelectorAll<HTMLElement>('[data-client-row]')];
+    if (page === 'clients') {
+      const query = search.trim().toLocaleLowerCase();
+      const expectedIds = orderedRecords(state.clients, orders.clients.data).filter(item => {
+        const inbound = clientInbounds(state, item);
+        return `${item.name} ${inbound.map(i => i.name).join(' ')}`.toLocaleLowerCase().includes(query)
+          && (!inboundFilter || clientInboundIds(item).includes(inboundFilter))
+          && (filter === 'all' || (filter === 'available' ? clientStatus(viewClient(item), inbound, now) === t('可用', 'Available') : clientStatus(viewClient(item), inbound, now) !== t('可用', 'Available')));
+      }).map(item => item.id);
+      const sameRows = expectedIds.length === renderedClients.length && expectedIds.every((id, index) => renderedClients[index]!.dataset.clientRow === id);
+      if (!sameRows && !root.hidden && !root.contains(document.activeElement) && !document.querySelector('dialog[open]')) {
+        listRows();
+        return;
+      }
+      if (renderedClients.length > 0) {
+        const clientById = new Map(state.clients.map(c => [c.id, c]));
+        let iconsDirty = false;
+        for (const row of renderedClients) {
+          const item = clientById.get(row.dataset.clientRow!);
+          if (!item) continue;
+          row.querySelector('[data-client-traffic]')!.innerHTML = trafficCell(item);
+          row.querySelector('[data-client-last]')!.innerHTML = lastOnlineCell(item);
+          const expiryTarget = row.querySelector<HTMLElement>('[data-client-expiry]');
+          if (expiryTarget) expiryTarget.innerHTML = expiryCell(item, now);
+          const ipTarget = row.querySelector<HTMLElement>('[data-client-ip]');
+          if (ipTarget && !ipTarget.contains(document.activeElement)) ipTarget.innerHTML = `${ipCell(item)}<small class="table-secondary">${subscriptionLabel(item)}</small>`;
+          const notifyTarget = row.querySelector<HTMLElement>('[data-client-notify]');
+          const notifyBusy = notifyTarget?.querySelector('[aria-busy="true"]');
+          if (notifyTarget && !notifyBusy && !notifyTarget.contains(document.activeElement)) {
+            const nextHtml = notifyCell(item);
+            if (notifyTarget.innerHTML !== nextHtml) { notifyTarget.innerHTML = nextHtml; iconsDirty = true; }
+          }
+        }
+        if (iconsDirty) refreshIcons();
+      }
+    }
+    const inboundById = new Map(state.inbounds.map(i => [i.id, i]));
+    root.querySelectorAll<HTMLElement>('[data-inbound-traffic]').forEach(cell => { cell.innerHTML = inboundTraffic(cell.dataset.inboundTraffic!); });
+    root.querySelectorAll<HTMLElement>('[data-inbound-dot]').forEach(dot => { const item = inboundById.get(dot.dataset.inboundDot!); if (item) dot.outerHTML = inboundDot(item); });
+  }
+  async function refreshClientIp(): Promise<void> {
+    if (ipLoading || page !== 'clients' || document.hidden || root.hidden) return;
+    ipLoading = true;
+    const gen = ipMutationGen;
+    try {
+      const nextIp = await api<IPLimitView>('runtime/iplimit');
+      if (gen !== ipMutationGen) return;
+      ipView = nextIp;
+      ipDialogRefresh?.();
+      patchClientView();
+    } catch { /* 保留上次 IP 快照，不阻塞流量刷新。 */ }
+    finally { ipLoading = false; }
+  }
+  async function refreshClientMeta(): Promise<void> {
+    if (metaLoading || page !== 'clients' || document.hidden || root.hidden) return;
+    const nowMs = Date.now();
+    const needSub = subscriptionService === null || nowMs - lastSubSyncAt >= 30_000;
+    const needNotify = notifyView === null || nowMs - lastNotifySyncAt >= 30_000;
+    if (!needSub && !needNotify) return;
+    metaLoading = true;
+    const notifyGen = notifyMutationGen;
+    try {
+      await Promise.all([
+        needSub ? api<{ data: { enabled: boolean } }>('panel/subscription').then(s => { subscriptionService = s.data.enabled; lastSubSyncAt = Date.now(); }).catch(() => {}) : Promise.resolve(),
+        needNotify ? api<{ clients: string[]; botEnabled: boolean }>('panel/telegram/notify').then(v => { if (notifyGen === notifyMutationGen) { notifyView = { clients: new Set(v.clients), botEnabled: v.botEnabled }; lastNotifySyncAt = Date.now(); } }).catch(() => {}) : Promise.resolve(),
+      ]);
+      patchClientView();
+    } finally { metaLoading = false; }
+  }
   async function refreshTraffic(): Promise<void> {
     if (trafficLoading || document.hidden || root.hidden) return;
+    if (page === 'clients') {
+      void refreshClientIp();
+      void refreshClientMeta();
+    }
     trafficLoading = true;
     try {
       const previous = traffic;
       traffic = await api<TrafficSnapshot>('runtime/traffic'); trafficError = '';
+      syncTrafficClock(traffic.serverTime);
       const seconds = previous?.sampledAt && traffic.sampledAt ? (Date.parse(traffic.sampledAt) - Date.parse(previous.sampledAt)) / 1000 : 0;
       speeds = {};
       if (seconds > 0 && seconds <= 30) {
@@ -883,31 +987,20 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
           const up = Number(BigInt(count.uplink) - BigInt(before.uplink)), down = Number(BigInt(count.downlink) - BigInt(before.downlink));
           if (up >= 0 && down >= 0) speeds[id] = { up: up / seconds, down: down / seconds };
         }
-      } if (page === 'clients') { ipView = await api<IPLimitView>('runtime/iplimit').catch(() => ipView); ipDialogRefresh?.(); subscriptionService = await api<{ data: { enabled: boolean } }>('panel/subscription').then(s => s.data.enabled, () => subscriptionService); notifyView = await api<{ clients: string[]; botEnabled: boolean }>('panel/telegram/notify').then(v => ({ clients: new Set(v.clients), botEnabled: v.botEnabled }), () => notifyView); } }
+      }
+    }
     catch (reason) { trafficError = (reason as Error).message; }
     finally {
       trafficLoading = false;
-      const label = root.querySelector('#traffic-status'); if (label) label.textContent = trafficStatus(traffic, trafficError);
+      const now = serverNow();
+      const label = root.querySelector('#traffic-status'); if (label) label.textContent = trafficStatus(traffic, trafficError, now);
       updateApplicationStatus();
-      // 周期更新不替换操作按钮，避免用户的键盘焦点丢失。
-      if (!root.hidden && !root.contains(document.activeElement) && !document.querySelector('dialog[open]')) listRows();
-      else root.querySelectorAll<HTMLElement>('[data-client-row]').forEach(row => {
-        const item = state.clients.find(client => client.id === row.dataset.clientRow); if (!item) return;
-        row.querySelector('[data-client-traffic]')!.innerHTML = trafficCell(item);
-        row.querySelector('[data-client-last]')!.innerHTML = lastOnlineCell(item);
-        const ipTarget = row.querySelector<HTMLElement>('[data-client-ip]');
-        if (ipTarget && !ipTarget.contains(document.activeElement)) ipTarget.innerHTML = `${ipCell(item)}<small class="table-secondary">${subscriptionLabel(item)}</small>`;
-        const notifyTarget = row.querySelector<HTMLElement>('[data-client-notify]');
-        if (notifyTarget && !notifyTarget.contains(document.activeElement)) notifyTarget.innerHTML = notifyCell(item);
-      });
-      refreshIcons();
-      root.querySelectorAll<HTMLElement>('[data-inbound-traffic]').forEach(cell => { cell.innerHTML = inboundTraffic(cell.dataset.inboundTraffic!); });
-      root.querySelectorAll<HTMLElement>('[data-inbound-dot]').forEach(dot => { const item = state.inbounds.find(inbound => inbound.id === dot.dataset.inboundDot); if (item) dot.outerHTML = inboundDot(item); });
+      patchClientView();
     }
   }
   if (persistent) {
     window.setInterval(() => { void refreshTraffic(); }, 5000);
     window.setInterval(() => { if (!root.hidden && !document.hidden) { updateApplicationStatus(); ipDialogClock?.(); } }, 1000);
   }
-  return { render(next) { if (page !== next) { search = ''; filter = 'all'; selected.clear(); if (next === 'inbounds') inboundFilter = ''; } page = next; renderList(); if (next === 'clients') void refreshChains(); if (!loaded) void load(); if (persistent) void refreshTraffic(); }, setRuntime(status, at) { runtime = status; runtimeAt = at; updateApplicationStatus(); } };
+  return { render(next) { if (page !== next) { search = ''; filter = 'all'; selected.clear(); if (next === 'inbounds') inboundFilter = ''; if (next === 'clients') { lastSubSyncAt = 0; lastNotifySyncAt = 0; } } page = next; renderList(); if (next === 'clients') void refreshChains(); if (!loaded) void load(); if (persistent) void refreshTraffic(); }, setRuntime(status, at) { runtime = status; runtimeAt = at; updateApplicationStatus(); } };
 }

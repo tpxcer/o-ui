@@ -20,6 +20,7 @@ import { confirmAction } from './confirm.ts';
 import { downloadIcon, startUpgrade, type PanelVersion } from './upgrade.ts';
 import { mountPrismRipple, type PrismRippleController } from './prism-ripple.ts';
 import { mountPrismMascots, type PrismMascotsController } from './prism-mascots.ts';
+import { formatSidebarClock, getPrismVisualMode, subscribePrismVisualMode, type PrismVisualMode } from './prism-prefs.ts';
 import './style.css';
 import { lang, languageButton, locale, setLang, t } from './i18n.ts';
 import { panelBase, panelPage, pageURL, type PanelPage } from './panel-routing.ts';
@@ -85,6 +86,10 @@ app.innerHTML = `
       ${[[t('系统状态', 'Dashboard'), 'gauge', 'home'], [t('入站列表', 'Inbounds'), 'log-in', 'inbounds'], [t('客户端', 'Clients'), 'users', 'clients'], [t('面板设置', 'Panel settings'), 'settings', 'settings'], [t('Xray 设置', 'Xray settings'), 'wrench', 'xray']].map(([label, name, id]) =>
         `<button class="nav-item${id === 'home' ? ' active' : ''}" data-nav="${id}" aria-label="${label}"${id === 'home' ? ' aria-current="page"' : ''}>${icon(name)}<span>${label}</span></button>`).join('')}
     </nav>
+    <div class="sidebar-clock" id="sidebar-clock" role="region" aria-label="${t('当前日期与时间', 'Current date and time')}" aria-live="off">
+      <time class="sidebar-clock-time" id="sidebar-clock-time"></time>
+      <span class="sidebar-clock-date" id="sidebar-clock-date"></span>
+    </div>
     <div class="repo-row"><a class="nav-item repo-link" href="https://github.com/tpxcer/o-ui" target="_blank" rel="noopener noreferrer" aria-label="${t('o-ui 项目主页（GitHub）', 'o-ui project home (GitHub)')}" title="${t('打开项目主页', 'Open the project home page')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .3a12 12 0 0 0-3.8 23.38c.6.12.83-.26.83-.57L9 21.07c-3.34.72-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.08-.74.09-.73.09-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.8 1.3 3.49 1 .1-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.14-.3-.54-1.52.1-3.18 0 0 1-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.28-1.55 3.29-1.23 3.29-1.23.64 1.66.24 2.88.12 3.18a4.65 4.65 0 0 1 1.23 3.22c0 4.61-2.8 5.63-5.48 5.92.42.36.81 1.1.81 2.22l-.01 3.29c0 .31.2.69.82.57A12 12 0 0 0 12 .3"/></svg><span class="prototype-version">${t('本地开发版 · 非生产面板', 'Local build · not a production panel')}</span></a><a class="icon-button tg-link" href="https://t.me/tpxcer" target="_blank" rel="noopener noreferrer" aria-label="${t('加入 Telegram 讨论群', 'Join the Telegram group')}" title="${t('加入 Telegram 讨论群', 'Join the Telegram group')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg></a></div>
     <div class="sidebar-bottom">
       ${authenticated ? `<button class="nav-item" id="logout">${icon('log-out')}<span>${t('退出登录', 'Sign out')}</span></button>` : ''}
@@ -167,19 +172,69 @@ if (authenticated) {
 
 function refreshIcons(): void { createIcons({ icons, attrs: { 'stroke-width': 1.7 } }); }
 installInfoTips();
+let prismVisualMode: PrismVisualMode = getPrismVisualMode();
 let prismRipple: PrismRippleController | null = null;
 let prismMascots: PrismMascotsController | null = null;
-prismRipple = mountPrismRipple(document.body);
+prismRipple = mountPrismRipple(document.body, { visualMode: prismVisualMode });
 prismRipple.setActive(true);
 const mascotSlot = document.querySelector<HTMLElement>('#prism-mascot-slot');
 const mascotDock = document.querySelector<HTMLElement>('#prism-mascot-dock');
 if (mascotSlot) {
   prismMascots = mountPrismMascots(mascotSlot, {
+    visualMode: prismVisualMode,
     onPulse: (x, y, strength) => prismRipple?.pulseAt(x, y, strength),
   });
   prismMascots.setMood(authenticated ? 'unknown' : 'demo');
 }
+function syncMascotDockLayout(isHome: boolean): void {
+  const showPets = prismVisualMode !== 'off';
+  if (mascotSlot) mascotSlot.hidden = !showPets;
+  if (isHome) {
+    if (mascotDock) mascotDock.hidden = true;
+    if (mascotSlot) prismMascots?.attachTo(mascotSlot);
+    document.body.classList.remove('has-mascot-dock');
+  } else if (mascotDock) {
+    mascotDock.hidden = !showPets;
+    if (showPets) prismMascots?.attachTo(mascotDock);
+    document.body.classList.toggle('has-mascot-dock', showPets);
+  }
+}
+const stopVisualSub = subscribePrismVisualMode(mode => {
+  prismVisualMode = mode;
+  prismRipple?.setVisualMode(mode);
+  prismMascots?.setVisualMode(mode);
+  syncMascotDockLayout(displayedPage === '' || displayedPage === 'home');
+});
+
+// 左侧边栏实时日期与时间（不可见或后台标签时停掉定时器，恢复可见立即刷新）
+const clockTimeEl = document.querySelector<HTMLTimeElement>('#sidebar-clock-time');
+const clockDateEl = document.querySelector<HTMLElement>('#sidebar-clock-date');
+const paintSidebarClock = () => {
+  if (!clockTimeEl || !clockDateEl) return;
+  const formatted = formatSidebarClock(new Date(), locale);
+  if (clockTimeEl.textContent !== formatted.time) {
+    clockTimeEl.textContent = formatted.time;
+    clockTimeEl.dateTime = formatted.iso;
+  }
+  if (clockDateEl.textContent !== formatted.date) clockDateEl.textContent = formatted.date;
+};
+let sidebarClockTimer = 0;
+const isClockVisible = () => !document.hidden && (mobileQuery.matches ? menuOpen : !document.body.classList.contains('sidebar-collapsed'));
+const syncSidebarClock = () => {
+  if (!isClockVisible()) {
+    if (sidebarClockTimer) { clearInterval(sidebarClockTimer); sidebarClockTimer = 0; }
+    return;
+  }
+  paintSidebarClock();
+  if (!sidebarClockTimer) sidebarClockTimer = window.setInterval(paintSidebarClock, 1000);
+};
+const onClockVisibility = () => { syncSidebarClock(); };
+document.addEventListener('visibilitychange', onClockVisibility);
+
 disposePrism = () => {
+  stopVisualSub();
+  if (sidebarClockTimer) { clearInterval(sidebarClockTimer); sidebarClockTimer = 0; }
+  document.removeEventListener('visibilitychange', onClockVisibility);
   prismRipple?.dispose();
   prismMascots?.dispose();
   document.body.classList.remove('has-mascot-dock');
@@ -251,6 +306,7 @@ function syncSidebar(): void {
   scrim.hidden = !(mobileQuery.matches && menuOpen);
   mobileMenu.setAttribute('aria-expanded', String(mobileQuery.matches && menuOpen));
   mobileMenu.setAttribute('aria-label', menuOpen ? t('关闭导航', 'Close navigation') : t('打开导航', 'Open navigation'));
+  syncSidebarClock();
 }
 function closeMenu(): void { menuOpen = false; syncSidebar(); }
 mobileMenu.addEventListener('click', () => {
@@ -280,6 +336,7 @@ collapseButton.addEventListener('click', () => {
   collapseButton.setAttribute('aria-label', collapsed ? t('展开侧栏', 'Expand sidebar') : t('收起侧栏', 'Collapse sidebar'));
   collapseButton.innerHTML = icon(collapsed ? 'panel-left-open' : 'panel-left-close');
   refreshIcons();
+  syncSidebarClock();
 });
 
 const dialog = document.querySelector<HTMLDialogElement>('#detail-dialog')!;
@@ -452,15 +509,7 @@ function navigate(page: string, historyMode: 'push' | 'replace' | 'none' = 'push
   const isHome = page === 'home';
   prismRipple?.setActive(true);
   prismMascots?.setActive(true);
-  if (isHome) {
-    if (mascotDock) mascotDock.hidden = true;
-    if (mascotSlot) prismMascots?.attachTo(mascotSlot);
-    document.body.classList.remove('has-mascot-dock');
-  } else if (mascotDock) {
-    mascotDock.hidden = false;
-    prismMascots?.attachTo(mascotDock);
-    document.body.classList.add('has-mascot-dock');
-  }
+  syncMascotDockLayout(isHome);
   if (['inbounds', 'clients'].includes(page)) management?.render(page as 'inbounds' | 'clients');
   if (page === 'xray') xraySettings!.render();
   if (page === 'settings') panelSettings.render();

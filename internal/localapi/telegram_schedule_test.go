@@ -150,4 +150,21 @@ func TestTelegramScheduleIndependentDeliveryAndIdentity(t *testing.T) {
 		t.Error("identity waited for lookup")
 	}
 	rt.public.mu.Unlock()
+
+	status := readTelegramScheduleStatus(ctx, rt.state)
+	if status.Report == nil || !status.Report.OK || status.Backup == nil || !status.Backup.OK {
+		t.Fatalf("expected recorded report/backup success status, got %+v", status)
+	}
+	// 备份锁忙时应记录跳过原因，而非无声丢失状态。
+	rt.backupMu.Lock()
+	ok, reason := rt.sendTelegramBackup(ctx, s, date("2026-12-02"))
+	rt.backupMu.Unlock()
+	if ok || reason == "" {
+		t.Fatalf("expected busy backup skip reason, got ok=%v reason=%q", ok, reason)
+	}
+	rt.recordTelegramScheduleStatus("backup", date("2026-12-02"), ok, reason)
+	status = readTelegramScheduleStatus(ctx, rt.state)
+	if status.Backup == nil || status.Backup.OK || status.Backup.Error == "" {
+		t.Fatalf("expected recorded busy backup failure, got %+v", status.Backup)
+	}
 }

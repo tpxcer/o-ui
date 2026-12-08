@@ -350,19 +350,40 @@ func (rt *Runtime) RunTelegram(ctx context.Context) {
 	}
 }
 
-func (rt *Runtime) sendTelegramReport(ctx context.Context, s telegramSettings, now time.Time) {
+// 进程启动时注册中英文映射，重启后历史定时失败原因在英文界面也能正确翻译。
+var (
+	tgErrPartialReport = i18n.T("部分接收者发送失败", "Failed to send to some recipients")
+	tgErrReportFailed  = i18n.T("定时报告发送失败，请检查机器人配置或网络", "Scheduled report failed; check bot settings or network")
+	tgErrNoChats       = i18n.T("未配置有效的管理员 Chat ID", "No valid admin chat ID configured")
+	tgErrBackupBusy    = i18n.T("备份或核心操作正忙，本次定时备份已跳过", "Backup or core task was busy; scheduled backup skipped")
+	tgErrBackupExport  = i18n.T("导出备份失败", "Backup export failed")
+	tgErrPartialBackup = i18n.T("部分接收者发送备份失败", "Failed to send backup to some recipients")
+	tgErrBackupFailed  = i18n.T("定时备份发送失败，请检查机器人配置或网络", "Scheduled backup failed; check bot settings or network")
+)
+
+func (rt *Runtime) sendTelegramReport(ctx context.Context, s telegramSettings, now time.Time) (bool, string) {
 	s = rt.telegramIdentity(s)
 	rt.mu.Lock()
 	report := rt.telegramReport(ctx, now)
 	rt.mu.Unlock()
-	_, _ = telegramBroadcast(ctx, s, report)
+	sent, err := telegramBroadcast(ctx, s, report)
+	if err != nil {
+		if sent > 0 {
+			return false, tgErrPartialReport
+		}
+		return false, tgErrReportFailed
+	}
+	if sent == 0 {
+		return false, tgErrNoChats
+	}
+	return true, ""
 }
 
-func (rt *Runtime) sendTelegramBackup(ctx context.Context, s telegramSettings, now time.Time) {
+func (rt *Runtime) sendTelegramBackup(ctx context.Context, s telegramSettings, now time.Time) (bool, string) {
 	s = rt.telegramIdentity(s)
 	// 与网页备份、核心操作串行；正在忙时跳过本次，不排队占用内存。
 	if !rt.backupMu.TryLock() {
-		return
+		return false, tgErrBackupBusy
 	}
 	rt.mu.Lock()
 	name, file, err := rt.exportBackup(ctx, s.BackupPassword)
@@ -371,13 +392,26 @@ func (rt *Runtime) sendTelegramBackup(ctx context.Context, s telegramSettings, n
 	lang := telegramLang()
 	if err != nil {
 		_, _ = telegramBroadcast(ctx, s, i18n.Pick(lang, "❌ <b>o-ui 备份失败</b>\n", "❌ <b>o-ui backup failed</b>\n")+html.EscapeString(i18n.Translate(err.Error(), lang)))
-		return
+		return false, tgErrBackupExport
 	}
-	for _, chat := range s.chats() {
+	chats := s.chats()
+	if len(chats) == 0 {
+		return false, tgErrNoChats
+	}
+	failed := 0
+	for _, chat := range chats {
 		if err := telegramDocumentSend(ctx, s.Token, chat, name, file, s.identify(backupCaption(now, s.BackupPassword != "", lang)), nil); err != nil {
+			failed++
 			_ = telegramMessage(ctx, s.Token, chat, s.identify(i18n.Pick(lang, "❌ 备份文件发送失败：", "❌ Failed to send the backup file: ")+html.EscapeString(i18n.Translate(err.Error(), lang))))
 		}
 	}
+	if failed > 0 {
+		if failed < len(chats) {
+			return false, tgErrPartialBackup
+		}
+		return false, tgErrBackupFailed
+	}
+	return true, ""
 }
 
 // backupCaption：未设口令时为不加密备份，提醒文件含节点密钥与私钥。
@@ -397,7 +431,7 @@ func registerTelegram(mux *http.ServeMux, rt *Runtime, state *store.Store) {
 			respond(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		respond(w, 200, map[string]any{"revision": revision, "data": s.view()})
+		respond(w, 200, map[string]any{"revision": revision, "data": s.view(), "scheduleStatus": readTelegramScheduleStatus(r.Context(), state)})
 	})
 	mux.HandleFunc("PUT /api/panel/telegram", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -429,7 +463,7 @@ func registerTelegram(mux *http.ServeMux, rt *Runtime, state *store.Store) {
 			respond(w, code, map[string]string{"error": message})
 			return
 		}
-		respond(w, 200, map[string]any{"revision": doc.Revision, "data": next.view()})
+		respond(w, 200, map[string]any{"revision": doc.Revision, "data": next.view(), "scheduleStatus": readTelegramScheduleStatus(r.Context(), state)})
 	})
 	// 测试按已保存的令牌与Chat ID发送，即使机器人未启用；不发送备份。
 	mux.HandleFunc("POST /api/panel/telegram/test", func(w http.ResponseWriter, r *http.Request) {

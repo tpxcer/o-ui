@@ -3,7 +3,7 @@ import { formatBytes } from './traffic.ts';
 export type Capacity = { used: string; total: string; percent: number | null };
 export type NetworkPoint = { at: string; upload: number | null; download: number | null };
 export type SystemSnapshot = {
-  at: string; cpu: number | null; memory: Capacity | null; swap: Capacity | null; disk: Capacity | null;
+  at: string; serverTime?: string; cpu: number | null; memory: Capacity | null; swap: Capacity | null; disk: Capacity | null;
   host: { name: string; system: string; architecture: string; cpus: number; cpuModel: string; uptime: number } | null;
   load: [number, number, number] | null;
   network: { interfaces: string[]; sent: string; received: string; upload: number | null; download: number | null } | null;
@@ -12,7 +12,7 @@ export type SystemSnapshot = {
   hostNetwork?: { upload: number | null; download: number | null } | null; hostHistory?: NetworkPoint[];
 };
 export type CoreMetrics = {
-  at: string; running: boolean; startedAt?: string;
+  at: string; serverTime?: string; running: boolean; startedAt?: string;
   memory: string | null; threads: number | null; tcp: number | null; udp: number | null; issues: string[];
 };
 

@@ -1,8 +1,10 @@
 import { t } from './i18n.ts';
 
 // Telegram通知机器人设置（参照OUI的Telegram标签）：令牌与备份口令只写不读，留空表示保持已保存的值。
+export interface TelegramScheduleRun { at: string; ok: boolean; error?: string }
+export interface TelegramScheduleStatus { report?: TelegramScheduleRun; backup?: TelegramScheduleRun }
 export interface TelegramView { enabled: boolean; chatIds: string; serverName?: string; reportTime: string; reportPeriod?: string; backupPeriod?: string; notifyLogin: boolean; cpuThreshold: number; backupEnabled: boolean; tokenSet: boolean; backupPasswordSet: boolean }
-export interface TelegramStatus { revision: number; data: TelegramView }
+export interface TelegramStatus { revision: number; data: TelegramView; scheduleStatus?: TelegramScheduleStatus }
 export interface TelegramForm { tgEnabled: boolean; tgToken: string; tgChatIds: string; tgServerName: string; tgReportTime: string; tgReportPeriod: string; tgBackupPeriod: string; tgNotifyLogin: boolean; tgCpuThreshold: string; tgBackupEnabled: boolean; tgBackupPassword: string; tgClearBackupPassword: boolean }
 export interface TelegramRequest { enabled: boolean; token: string; chatIds: string; serverName: string; reportTime: string; reportPeriod: string; backupPeriod: string; notifyLogin: boolean; cpuThreshold: number; backupEnabled: boolean; backupPassword: string; clearBackupPassword: boolean }
 
