@@ -85,9 +85,6 @@ export function formatBytes(bytes: bigint | number | null, base: 1000 | 1024 = 1
   return `${text} ${units[unit]}`;
 }
 
-// OUI的在线判定：最近2分钟内有流量。
-export const onlineWindowMs = 2 * 60 * 1000;
-
 export function trafficSpeedVisible(online: boolean, rate?: { up: number; down: number }): boolean {
   return online && !!rate && Number.isFinite(rate.up) && Number.isFinite(rate.down) && rate.up >= 0 && rate.down >= 0;
 }

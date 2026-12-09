@@ -230,9 +230,12 @@ test('客户端启用与最近上线分列，在线有效采样显示速度，�
     if (path.endsWith('/api/runtime/traffic')) {
       samples++;
       const sampledAt = new Date(start + samples * 2000).toISOString();
-      return Response.json({ totals: { [id]: { uplink: String(samples * 2000), downlink: String(samples * 4000) } }, lastOnline: { [id]: new Date(mode === 'online' ? start : start - 33 * 60000).toISOString() }, sampledAt, collecting: mode !== 'stopped', intervalSeconds: 2, issue: '', incomplete: false });
+      return Response.json({ serverTime: sampledAt, totals: { [id]: { uplink: String(samples * 2000), downlink: String(samples * 4000) } }, lastOnline: { [id]: new Date(mode === 'online' ? start : start - 33 * 60000).toISOString() }, sampledAt, collecting: mode !== 'stopped', intervalSeconds: 2, issue: '', incomplete: false });
     }
-    if (path.endsWith('/api/runtime/iplimit')) return Response.json({ clients: {} });
+    if (path.endsWith('/api/runtime/iplimit')) {
+      const nowISO = new Date(start + samples * 2000).toISOString();
+      return Response.json({ enforced: true, issue: '', revision: 1, workspaceRevision: 1, serverTime: nowISO, clients: mode === 'online' ? { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [] } } : {} });
+    }
     if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
     return Response.json({ clients: [], botEnabled: false });
   }, async (root, _dialogs, _confirmation, timers) => {
@@ -640,4 +643,577 @@ test('客户端名后显示链式代理按钮，点击传递匹配出站位置',
     assert.equal((html.match(/class="client-chain"/g) ?? []).length, 1);
     clickWorkspace(root, 'data-op', 'client-chain', client.id); assert.deepEqual(targets, ['fixture-proxy']);
   }, undefined, async () => Response.json({ revision: 1, data: settings }));
+});
+
+test('在线状态与活跃未封禁 IP 关联：无活跃 IP、停机、失败或全端口封禁时不显示在线，入站页同步心跳点', async () => {
+  const state = workspaceFixture();
+  state.clients.forEach(client => { client.enabled = true; client.expiresAt = null; client.quotaGB = 0; });
+  state.inbounds.forEach(inbound => { inbound.enabled = true; });
+  const client = state.clients[0], id = client.id, inbound = state.inbounds.find(item => item.id === client.inboundId)!;
+  const inboundId = inbound.id, port = inbound.port, protocol = inbound.preset === 'hy2' ? 'udp' : 'tcp';
+  let samples = 0;
+  let ipScenario: 'none-recent' | 'active-old' | 'banned-only' | 'error' | 'stopped-with-ip' = 'none-recent';
+  const start = Date.now();
+  await withPage(async url => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) return Response.json({ revision: 1, data: state });
+    if (path.endsWith('/api/runtime/traffic')) {
+      samples++;
+      const sampledAt = new Date(start + samples * 2000).toISOString();
+      const lastOnlineAt = ipScenario === 'active-old' ? new Date(start - 33 * 60000).toISOString() : sampledAt;
+      return Response.json({ serverTime: sampledAt, totals: { [id]: { uplink: String(samples * 2000), downlink: String(samples * 4000) } }, lastOnline: { [id]: lastOnlineAt }, sampledAt, collecting: ipScenario !== 'stopped-with-ip', intervalSeconds: 2, issue: '', incomplete: false });
+    }
+    if (path.endsWith('/api/runtime/iplimit')) {
+      if (ipScenario === 'error') throw new Error('iplimit failed');
+      const nowISO = new Date(start + samples * 2000).toISOString();
+      const until = new Date(start + 10 * 60000).toISOString();
+      const clients = ipScenario === 'none-recent' ? {}
+        : (ipScenario === 'active-old' || ipScenario === 'stopped-with-ip') ? { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [] } }
+        : { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [{ ip: '203.0.113.7', until, port, protocol }], exempt: [] } };
+      return Response.json({ enforced: false, issue: '助手未安装', revision: 1, workspaceRevision: 1, serverTime: nowISO, clients });
+    }
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: false });
+  }, async (root, dialogs, _confirmation, timers) => {
+    root.hidden = false;
+    const management = initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true);
+    management.render('clients');
+    await settle();
+    const poll = timers.find(timer => timer.delay === 5000)!;
+    // 场景 1：最近刚有流量（lastOnline = 当前）但活跃 IP 为 0，不显示在线与速度行。
+    let html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /刚刚上线过/);
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online|speed-pair/);
+    // 场景 2：即使 33 分钟前才有流量记录且无防火墙助手，只要有未封禁活跃 IP 即显示在线。
+    ipScenario = 'active-old';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /1 \/ ∞ 在线 IP/);
+    assert.match(html, /data-client-last><span class="status-badge is-online"/);
+    assert.match(html, /speed-pair/);
+    // 场景 3：online 里只剩全端口已封禁 IP 时，在线 IP 计为 0 且不显示在线。
+    ipScenario = 'banned-only';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.match(html, /已封禁 1/);
+    assert.doesNotMatch(html, /status-badge is-online|speed-pair/);
+    // 场景 4：核心停止即使 iplimit 仍返回停机前旧 IP，也必须显示 0 / ∞ 在线 IP 且弹窗不显示在线 IP。
+    ipScenario = 'stopped-with-ip';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online|speed-pair/);
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const stoppedModal = dialogs.at(-1)!;
+    assert.match(stoppedModal.innerHTML, /在线 <small>0<\/small>/);
+    stoppedModal.close(); await settle();
+    // 场景 5：先恢复活跃 IP，再模拟已打开弹窗期间后台轮询失败，列表显示 — / ∞、弹窗同步清零并提示读取失败。
+    ipScenario = 'active-old';
+    poll.callback(); await settle();
+    assert.match(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const liveModal = dialogs.at(-1)!;
+    assert.match(liveModal.innerHTML, /在线 <small>1<\/small>/);
+    ipScenario = 'error';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /— \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online|speed-pair/);
+    assert.match(liveModal.innerHTML, /在线 <small>0<\/small>/);
+    assert.match(liveModal.innerHTML, /在线 IP 状态读取失败/);
+    liveModal.close(); await settle();
+    // 场景 6：切到入站页后同样轮询 runtime/iplimit 并驱动心跳点。
+    ipScenario = 'active-old';
+    const dot = new Control() as Control & { outerHTML?: string };
+    dot.dataset.inboundDot = inboundId;
+    root.groups.set('[data-inbound-dot]', [dot]);
+    management.render('inbounds'); await settle();
+    assert.match(dot.outerHTML ?? '', new RegExp(`class="inbound-dot is-online" data-inbound-dot="${inboundId}"`));
+    ipScenario = 'none-recent';
+    poll.callback(); await settle();
+    assert.match(dot.outerHTML ?? '', new RegExp(`class="inbound-dot is-on" data-inbound-dot="${inboundId}"`));
+  });
+});
+
+test('弹窗手动封禁唯一在线 IP 后，客户端列表立即取消在线标记', async () => {
+  const state = workspaceFixture();
+  state.clients.forEach(client => { client.enabled = true; client.expiresAt = null; client.quotaGB = 0; });
+  state.inbounds.forEach(inbound => { inbound.enabled = true; });
+  const client = state.clients[0], id = client.id, inbound = state.inbounds.find(item => item.id === client.inboundId)!;
+  const port = inbound.port, protocol = inbound.preset === 'hy2' ? 'udp' : 'tcp';
+  const nowISO = new Date().toISOString();
+  const onlineView = { enforced: true, issue: '', revision: 4, workspaceRevision: 1, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [] } } };
+  const bannedView = { enforced: true, issue: '', revision: 5, workspaceRevision: 1, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [{ ip: '203.0.113.7', until: new Date(Date.now() + 60 * 60000).toISOString(), manual: true, port, protocol }], exempt: [] } } };
+  let banned = false;
+  await withPage(async url => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) return Response.json({ revision: 1, data: state });
+    if (path.endsWith('/api/runtime/traffic')) return Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: true, intervalSeconds: 2, issue: '', incomplete: false });
+    if (path.endsWith('/api/runtime/iplimit')) return Response.json(banned ? bannedView : onlineView);
+    if (path.endsWith('/api/runtime/iplimit/ban')) { banned = true; return Response.json(bannedView); }
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: false });
+  }, async (root, dialogs) => {
+    root.hidden = false;
+    initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true).render('clients');
+    await settle();
+    assert.match(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
+    assert.match(root.querySelector('#list-content').innerHTML, /1 \/ ∞ 在线 IP/);
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const modal = dialogs.find(item => item.id === 'edit-dialog')!, button = new Control();
+    button.dataset.ip = '203.0.113.7'; modal.groups.set('[data-ip]', [button]);
+    modal.querySelector('[data-ip-refresh]').fire(); await settle();
+    button.fire(); await settle();
+    modal.querySelector('[data-ip-ban]').fire(); await settle();
+    const html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.match(html, /已封禁 1/);
+    assert.doesNotMatch(html, /status-badge is-online|speed-pair/);
+  });
+});
+
+test('迟到 IP 响应不覆盖更新后的封禁或失败状态', async () => {
+  const state = workspaceFixture();
+  state.clients.forEach(client => { client.enabled = true; client.expiresAt = null; client.quotaGB = 0; client.ipLimit = 2; });
+  state.inbounds.forEach(inbound => { inbound.enabled = true; });
+  const client = state.clients[0], id = client.id, inbound = state.inbounds.find(item => item.id === client.inboundId)!;
+  const port = inbound.port, protocol = inbound.preset === 'hy2' ? 'udp' : 'tcp';
+  const nowISO = new Date().toISOString();
+  const onlineView = (rev = 1) => ({ enforced: true, issue: '', revision: 4, workspaceRevision: rev, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [] } } });
+  const bannedView = { enforced: true, issue: '', revision: 5, workspaceRevision: 2, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [{ ip: '203.0.113.7', until: new Date(Date.now() + 60 * 60000).toISOString(), manual: true, port, protocol }], exempt: [] } } };
+  let wsRev = 1, banned = false;
+  let holdNextIP: ((res: Response) => void) | null = null, failNextIP = false, holdOnce = false;
+  await withPage(async (url, options) => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) {
+      if (options?.method === 'PUT') {
+        wsRev = 2;
+        const sent = JSON.parse(String(options.body));
+        return Response.json({ revision: wsRev, data: sent.data, applied: true });
+      }
+      return Response.json({ revision: wsRev, data: state });
+    }
+    if (path.endsWith('/api/runtime/traffic')) return Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: true, intervalSeconds: 2, issue: '', incomplete: false });
+    if (path.endsWith('/api/runtime/iplimit/ban')) { banned = true; return Response.json(bannedView); }
+    if (path.endsWith('/api/runtime/iplimit')) {
+      if (failNextIP) { failNextIP = false; return Response.json({ error: 'refresh failed' }, { status: 500 }); }
+      if (holdOnce) { holdOnce = false; return await new Promise<Response>(resolve => { holdNextIP = resolve; }); }
+      return Response.json(banned ? bannedView : onlineView(wsRev));
+    }
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: false });
+  }, async (root, dialogs, _confirmation, timers) => {
+    root.hidden = false;
+    initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true).render('clients');
+    await settle();
+    const poll = timers.find(timer => timer.delay === 5000)!;
+    // 1. 后台轮询早于弹窗 refresh 失败发出，旧响应晚到后不得覆盖 ipError 或恢复在线。
+    holdOnce = true;
+    poll.callback();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(holdNextIP);
+    failNextIP = true;
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const errModal = dialogs.at(-1)!;
+    assert.match(errModal.innerHTML, /refresh failed/);
+    assert.match(root.querySelector('#list-content').innerHTML, /— \/ 2 在线 IP/);
+    assert.doesNotMatch(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
+    holdNextIP!(Response.json(onlineView(wsRev))); holdNextIP = null; await settle();
+    assert.doesNotMatch(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
+    assert.match(errModal.innerHTML, /在线 <small>0<\/small>/);
+    errModal.close(); await settle();
+    // 2. 保存上限后的补读挂起，关窗重开手动封禁成功后补读才返回，不得覆盖为 1 / 2 在线。
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const modal = dialogs.at(-1)!;
+    const input = modal.querySelector('[data-ip-limit]');
+    input.value = '2'; input.fire('input', { target: input });
+    holdOnce = true;
+    modal.querySelector('[data-ip-save]').fire(); await settle();
+    assert.ok(holdNextIP);
+    const finishSaveRead = holdNextIP as (res: Response) => void;
+    holdNextIP = null;
+    modal.close(); await settle();
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const banModal = dialogs.at(-1)!, button = new Control();
+    button.dataset.ip = '203.0.113.7'; banModal.groups.set('[data-ip]', [button]);
+    banModal.querySelector('[data-ip-refresh]').fire(); await settle();
+    button.fire(); await settle();
+    banModal.querySelector('[data-ip-ban]').fire(); await settle();
+    assert.match(root.querySelector('#list-content').innerHTML, /0 \/ 2 在线 IP/);
+    assert.doesNotMatch(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
+    finishSaveRead(Response.json(onlineView(wsRev))); await settle();
+    assert.match(root.querySelector('#list-content').innerHTML, /0 \/ 2 在线 IP/);
+    assert.doesNotMatch(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
+  });
+});
+
+test('核心停机重启、封禁期间后台轮询与弹窗首次失败后后台恢复保持严格一致', async () => {
+  const state = workspaceFixture();
+  state.clients.forEach(client => { client.enabled = true; client.expiresAt = null; client.quotaGB = 0; });
+  state.inbounds.forEach(inbound => { inbound.enabled = true; });
+  const client = state.clients[0], id = client.id, inbound = state.inbounds.find(item => item.id === client.inboundId)!;
+  const port = inbound.port, protocol = inbound.preset === 'hy2' ? 'udp' : 'tcp';
+  const nowISO = new Date().toISOString();
+  const onlineView = { enforced: true, issue: '', revision: 4, workspaceRevision: 1, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [] } } };
+  const bannedView = { enforced: true, issue: '', revision: 5, workspaceRevision: 1, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [{ ip: '203.0.113.7', until: new Date(Date.now() + 60 * 60000).toISOString(), manual: true, port, protocol }], exempt: [] } } };
+  let getTraffic: () => Promise<Response> | Response = () => Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: true, intervalSeconds: 2, issue: '', incomplete: false });
+  let getIP: () => Promise<Response> | Response = () => Response.json(onlineView);
+  let doBan: () => Promise<Response> | Response = () => Response.json(bannedView);
+  await withPage(async url => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) return Response.json({ revision: 1, data: state });
+    if (path.endsWith('/api/runtime/traffic')) return getTraffic();
+    if (path.endsWith('/api/runtime/iplimit')) return getIP();
+    if (path.endsWith('/api/runtime/iplimit/ban')) return doBan();
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: false });
+  }, async (root, dialogs, _confirmation, timers) => {
+    root.hidden = false;
+    const management = initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true);
+    management.render('clients');
+    await settle();
+    const poll = timers.find(timer => timer.delay === 5000)!;
+    const html = () => root.querySelector('#list-content').innerHTML;
+
+    // 1. 弹窗选中 IP 后，晚到的停机状态必须立即把弹窗同步更新为在线 0。
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const stopModal = dialogs.at(-1)!;
+    const selBtn = new Control(); selBtn.dataset.ip = '203.0.113.7';
+    stopModal.groups.set('[data-ip]', [selBtn]);
+    stopModal.querySelector('[data-ip-refresh]').fire(); await settle();
+    selBtn.fire();
+    assert.match(stopModal.innerHTML, /在线 <small>1<\/small>/);
+    assert.match(stopModal.innerHTML, /id="ip-action-panel"/);
+    let finishTraffic!: (res: Response) => void;
+    getTraffic = () => new Promise(resolve => { finishTraffic = resolve; });
+    poll.callback(); await new Promise(resolve => setImmediate(resolve));
+    finishTraffic(Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: false, intervalSeconds: 2, issue: '', incomplete: false }));
+    await settle();
+    assert.match(html(), /0 \/ ∞ 在线 IP/);
+    assert.match(stopModal.innerHTML, /在线 <small>0<\/small>/);
+    stopModal.close(); await settle();
+
+    // 2. 重启重新开始采集时，在收到新一代 IP 快照前绝不用停机前旧 IP 恢复在线标记。
+    let finishRestartIP!: (res: Response) => void;
+    getTraffic = () => Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: true, intervalSeconds: 2, issue: '', incomplete: false });
+    getIP = () => new Promise(resolve => { finishRestartIP = resolve; });
+    poll.callback(); await settle();
+    assert.match(html(), /— \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html(), /status-badge is-online/);
+    finishRestartIP(Response.json(onlineView)); await settle();
+    assert.match(html(), /1 \/ ∞ 在线 IP/);
+    assert.match(html(), /status-badge is-online/);
+
+    // 3. 弹窗首次读取失败且焦点在 IP 上限输入框时，后台轮询恢复成功应解锁“保存上限”并同步弹窗在线数。
+    getIP = () => Response.json({ error: 'first read failed' }, { status: 500 });
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const recoverModal = dialogs.at(-1)!;
+    assert.match(recoverModal.innerHTML, /first read failed/);
+    assert.match(recoverModal.innerHTML, /在线 <small>0<\/small>/);
+    const limitFocus = recoverModal.querySelector('[data-ip-limit]');
+    limitFocus.dataset.ipLimit = '';
+    recoverModal.contains = ((el: unknown) => el === limitFocus) as unknown as () => boolean;
+    (document as unknown as { activeElement: unknown }).activeElement = limitFocus;
+    getIP = () => Response.json(onlineView);
+    poll.callback(); await settle();
+    assert.match(html(), /1 \/ ∞ 在线 IP/);
+    assert.match(recoverModal.innerHTML, /在线 <small>1<\/small>/);
+    assert.doesNotMatch(recoverModal.innerHTML, /first read failed/);
+    assert.doesNotMatch(recoverModal.innerHTML, /data-ip-save[^>]*disabled/);
+    (document as unknown as { activeElement: unknown }).activeElement = null;
+
+    // 4. 封禁进行期间触发停机流量轮询与旧轮询，封禁成功后仍必须写入封禁记录、显示已封禁 1，且停机后再重启保持一致。
+    const button = new Control();
+    button.dataset.ip = '203.0.113.7'; recoverModal.groups.set('[data-ip]', [button]);
+    recoverModal.querySelector('[data-ip-refresh]').fire(); await settle();
+    button.fire(); await settle();
+    let finishBan!: (res: Response) => void;
+    doBan = () => new Promise(resolve => { finishBan = resolve; });
+    recoverModal.querySelector('[data-ip-ban]').fire(); await settle();
+    getTraffic = () => Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: false, intervalSeconds: 2, issue: '', incomplete: false });
+    poll.callback(); await settle();
+    finishBan(Response.json(bannedView)); await settle();
+    assert.match(html(), /0 \/ ∞ 在线 IP/);
+    assert.match(html(), /已封禁 1/);
+    assert.doesNotMatch(html(), /status-badge is-online/);
+    assert.match(recoverModal.innerHTML, /封禁已生效/);
+    assert.match(recoverModal.innerHTML, /已封禁 <small>1<\/small>/);
+    recoverModal.close(); await settle();
+
+    // 5. 运行状态暂失联（setRuntime(null)）后同修订核心带着新 startedAt 重启，收到新 IP 快照前屏蔽旧在线。
+    getTraffic = () => Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting: true, intervalSeconds: 2, issue: '', incomplete: false });
+    getIP = () => Response.json(onlineView);
+    poll.callback(); await settle();
+    assert.match(html(), /status-badge is-online/);
+    management.setRuntime({ running: true, version: '26.7.28', workspaceRevision: 1, settingsRevision: 1, inbounds: 1, startedAt: '2026-12-09T01:00:00Z' }, Date.now());
+    management.setRuntime(null, Date.now());
+    let finishNewGen!: (res: Response) => void;
+    getIP = () => new Promise(resolve => { finishNewGen = resolve; });
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const restartModal = dialogs.at(-1)!;
+    // 先等首次 refresh 返回后，再模拟同修订新 startedAt 重启。
+    finishNewGen(Response.json(onlineView)); await settle();
+    assert.match(restartModal.innerHTML, /在线 <small>1<\/small>/);
+    getIP = () => new Promise(resolve => { finishNewGen = resolve; });
+    management.setRuntime({ running: true, version: '26.7.28', workspaceRevision: 1, settingsRevision: 1, inbounds: 1, startedAt: '2026-12-09T01:05:00Z' }, Date.now());
+    assert.match(html(), /— \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html(), /status-badge is-online/);
+    assert.match(restartModal.innerHTML, /在线 <small>0<\/small>/);
+    finishNewGen(Response.json(onlineView)); await settle();
+    assert.match(html(), /1 \/ ∞ 在线 IP/);
+    assert.match(restartModal.innerHTML, /在线 <small>1<\/small>/);
+    restartModal.close(); await settle();
+  });
+});
+
+test('多入站客户端按生效端口与待解封状态判定；原地更新不替换回焦按钮且正确插拔封禁徽标', async () => {
+  const state = workspaceFixture();
+  const in0 = state.inbounds[0], in1 = state.inbounds[1];
+  in0.enabled = true; in1.enabled = true;
+  const c0 = { ...state.clients[0], enabled: true, expiresAt: null, quotaGB: 0, inboundIds: [in0.id, in1.id] };
+  state.clients = [c0];
+  state.inbounds = [in0, in1];
+  const nowISO = new Date().toISOString();
+  const futureISO = new Date(Date.now() + 60 * 60000).toISOString();
+  const pastISO = new Date(Date.now() - 60_000).toISOString();
+  const port0 = in0.port, proto0 = in0.preset === 'hy2' ? 'udp' : 'tcp';
+  const port1 = in1.port, proto1 = in1.preset === 'hy2' ? 'udp' : 'tcp';
+  let stage: 'partial' | 'full' | 'unapplied-second' | 'endpoints-omitted' | 'expired-pending' | 'offline' = 'partial';
+  await withPage(async url => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) return Response.json({ revision: 2, data: state });
+    if (path.endsWith('/api/runtime/traffic')) return Response.json({ serverTime: nowISO, totals: { [c0.id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [c0.id]: nowISO }, sampledAt: nowISO, collecting: true, intervalSeconds: 2, issue: '', incomplete: false });
+    if (path.endsWith('/api/runtime/iplimit')) {
+      const bans = stage === 'partial' || stage === 'unapplied-second' || stage === 'endpoints-omitted'
+        ? [{ ip: '203.0.113.7', until: futureISO, port: port0, protocol: proto0 }]
+        : stage === 'expired-pending'
+          ? [{ ip: '203.0.113.7', until: pastISO, port: port0, protocol: proto0 }, { ip: '203.0.113.7', until: pastISO, port: port1, protocol: proto1 }]
+          : [{ ip: '203.0.113.7', until: futureISO, port: port0, protocol: proto0 }, { ip: '203.0.113.7', until: futureISO, port: port1, protocol: proto1 }];
+      const endpoints = stage === 'unapplied-second'
+        ? [{ port: port0, protocol: proto0 }]
+        : stage === 'endpoints-omitted'
+          ? undefined
+          : [{ port: port0, protocol: proto0 }, { port: port1, protocol: proto1 }];
+      const online = stage === 'offline' ? [] : [{ ip: '203.0.113.7', lastSeen: nowISO }];
+      const clientView: Record<string, unknown> = { online, banned: stage === 'offline' ? [] : bans, exempt: [] };
+      if (endpoints !== undefined) clientView.endpoints = endpoints;
+      return Response.json({ enforced: true, endpointsKnown: stage !== 'endpoints-omitted', issue: '', revision: 1, workspaceRevision: 2, serverTime: nowISO, clients: { [c0.id]: clientView } });
+    }
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: false });
+  }, async (root, dialogs, _confirmation, timers) => {
+    root.hidden = false;
+    const management = initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true);
+    management.setRuntime({ running: true, version: '26.7.28', workspaceRevision: 2, settingsRevision: 1, inbounds: 2 }, Date.now());
+    management.render('clients');
+    await settle();
+    const poll = timers.find(timer => timer.delay === 5000)!;
+    // 部分端口封禁：仍视为在线且弹窗展示在线 1。
+    let html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /1 \/ ∞ 在线 IP/);
+    assert.match(html, /已封禁 1/);
+    assert.match(html, /status-badge is-online/);
+    clickWorkspace(root, 'op', 'iplimit', c0.id); await settle();
+    assert.match(dialogs.at(-1)!.innerHTML, /在线 <small>1<\/small>/);
+    dialogs.at(-1)!.close(); await settle();
+    // 全部关联端口都封禁：在线 IP 变为 0 且撤下在线状态。
+    stage = 'full';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online/);
+    clickWorkspace(root, 'op', 'iplimit', c0.id); await settle();
+    assert.match(dialogs.at(-1)!.innerHTML, /在线 <small>0<\/small>/);
+    dialogs.at(-1)!.close(); await settle();
+    // 第二入站仅保存为草稿、核心实际仍只生效第 1 端口时：唯一生效端口已封禁即算离线（0 / ∞）。
+    stage = 'unapplied-second';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online/);
+    clickWorkspace(root, 'op', 'iplimit', c0.id); await settle();
+    assert.match(dialogs.at(-1)!.innerHTML, /在线 <small>0<\/small>/);
+    dialogs.at(-1)!.close(); await settle();
+    // 生效端口未知（endpointsKnown: false）且 runtime 状态暂失联时，setRuntime(null) 立即触发保守判定，不依赖下次轮询。
+    stage = 'endpoints-omitted';
+    poll.callback(); await settle();
+    management.setRuntime(null, Date.now());
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online/);
+    clickWorkspace(root, 'op', 'iplimit', c0.id); await settle();
+    assert.match(dialogs.at(-1)!.innerHTML, /在线 <small>0<\/small>/);
+    dialogs.at(-1)!.close(); await settle();
+    // 已到期但仍在 banned 列表待解封时，不得提前把该 IP 同时放到“在线”组。
+    stage = 'expired-pending';
+    poll.callback(); await settle();
+    html = root.querySelector('#list-content').innerHTML;
+    assert.match(html, /0 \/ ∞ 在线 IP/);
+    assert.doesNotMatch(html, /status-badge is-online/);
+    clickWorkspace(root, 'op', 'iplimit', c0.id); await settle();
+    assert.match(dialogs.at(-1)!.innerHTML, /在线 <small>0<\/small>/);
+    assert.match(dialogs.at(-1)!.innerHTML, /已封禁 <small>1<\/small>/);
+    assert.match(dialogs.at(-1)!.innerHTML, /待解封/);
+    dialogs.at(-1)!.close(); await settle();
+
+    // 真实行局部更新分支：键盘打开弹窗后（焦点进入弹窗），首次查询不得重写 ipTarget.innerHTML 销毁回焦按钮，且正确插拔封禁徽标。
+    stage = 'offline';
+    poll.callback(); await settle();
+    const row = new Control();
+    row.dataset.clientRow = c0.id;
+    const ipTarget = new Control() as Control & { insertBefore?: (node: Control, ref: Control | null) => void; attrs?: Map<string, string> };
+    const opener = new Control();
+    opener.textContent = '0 / ∞ 在线 IP';
+    let focusReturned = 0;
+    opener.focus = () => { focusReturned++; };
+    const subEl = new Control();
+    subEl.textContent = '订阅已停用（全局）';
+    let bannedBadge: (Control & { attrs?: Map<string, string> }) | null = null;
+    ipTarget.querySelector = ((selector: string) => {
+      if (selector === '[data-op="iplimit"]') return opener;
+      if (selector === '[data-ip-sub]') return subEl;
+      if (selector === '[data-ip-banned]') return bannedBadge as unknown as Control;
+      return null as unknown as Control;
+    }) as (selector: string) => Control;
+    ipTarget.insertBefore = (node: Control) => {
+      const tagged = node as Control & { attrs?: Map<string, string> };
+      if (tagged.attrs?.has('data-ip-banned')) {
+        bannedBadge = tagged;
+        bannedBadge.remove = () => { bannedBadge = null; };
+      }
+    };
+    const getBanned = () => bannedBadge;
+    const origCreate = document.createElement;
+    document.createElement = ((tag: string) => {
+      const el = origCreate(tag) as unknown as Control & { attrs?: Map<string, string> };
+      el.attrs = new Map();
+      (el as unknown as { setAttribute: (k: string, v: string) => void }).setAttribute = (k: string, v: string) => { el.attrs!.set(k, v); };
+      return el as unknown as HTMLElement;
+    }) as typeof document.createElement;
+    const descriptor = Object.getOwnPropertyDescriptor(Control.prototype, 'innerHTML')!;
+    Object.defineProperty(ipTarget, 'innerHTML', {
+      set(value: string) { opener.isConnected = false; descriptor.set!.call(this, value); },
+      get() { return descriptor.get!.call(this); },
+    });
+    row.controls.set('[data-client-ip]', ipTarget);
+    root.groups.set('[data-client-row]', [row]);
+
+    // 先将焦点放在 opener 上打开弹窗，随后 showModal 将焦点移入弹窗，后台转入 partial（插入封禁徽标）。
+    (document as unknown as { activeElement: unknown }).activeElement = opener;
+    stage = 'partial';
+    const button = new Control(); button.dataset.op = 'iplimit'; button.dataset.id = c0.id;
+    root.fire('click', { target: button });
+    const activeModal = dialogs.at(-1)!;
+    (document as unknown as { activeElement: unknown }).activeElement = activeModal.querySelector('[data-close]');
+    await settle();
+    assert.equal(opener.isConnected, true, '打开弹窗后首次刷新不得替换原按钮');
+    assert.equal(opener.textContent, '1 / ∞ 在线 IP');
+    assert.ok(getBanned(), '首次出现封禁时应就地插入封禁徽标');
+    assert.equal(getBanned()!.textContent, '已封禁 1');
+    // 关闭弹窗，验证焦点正确回到未断开的原 opener 按钮；随后恢复 offline 并移除封禁徽标。
+    activeModal.close(); await settle();
+    assert.equal(focusReturned, 1);
+    stage = 'offline';
+    poll.callback(); await settle();
+    assert.equal(opener.textContent, '0 / ∞ 在线 IP');
+    assert.equal(getBanned(), null, '封禁消除后应就地移除封禁徽标');
+    assert.doesNotMatch(row.querySelector('[data-client-last]').innerHTML, /status-badge is-online/);
+    document.createElement = origCreate;
+  });
+});
+
+test('停机慢轮询恢复解锁、重开弹窗不丢慢封禁、换代清选中且无变化不重建时长下拉框', async () => {
+  const state = workspaceFixture();
+  state.clients.forEach(client => { client.enabled = true; client.expiresAt = null; client.quotaGB = 0; });
+  state.inbounds.forEach(inbound => { inbound.enabled = true; });
+  const client = state.clients[0], id = client.id, inbound = state.inbounds.find(item => item.id === client.inboundId)!;
+  const port = inbound.port, protocol = inbound.preset === 'hy2' ? 'udp' : 'tcp';
+  const nowISO = new Date().toISOString();
+  const onlineView = { enforced: true, endpointsKnown: true, issue: '', revision: 4, workspaceRevision: 1, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [], endpoints: [{ port, protocol }] } } };
+  const bannedView = { enforced: true, endpointsKnown: true, issue: '', revision: 5, workspaceRevision: 1, serverTime: nowISO, clients: { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [{ ip: '203.0.113.7', until: new Date(Date.now() + 60 * 60000).toISOString(), manual: true, port, protocol }], exempt: [], endpoints: [{ port, protocol }] } } };
+  let collecting = false, banCalls = 0;
+  let getIP: () => Promise<Response> | Response = () => Response.json(onlineView);
+  let doBan: () => Promise<Response> | Response = () => { banCalls++; return Response.json(bannedView); };
+  await withPage(async url => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) return Response.json({ revision: 1, data: state });
+    if (path.endsWith('/api/runtime/traffic')) return Response.json({ serverTime: nowISO, totals: { [id]: { uplink: '2000', downlink: '4000' } }, lastOnline: { [id]: nowISO }, sampledAt: nowISO, collecting, intervalSeconds: 2, issue: '', incomplete: false });
+    if (path.endsWith('/api/runtime/iplimit')) return getIP();
+    if (path.endsWith('/api/runtime/iplimit/ban')) return doBan();
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: false });
+  }, async (root, dialogs, _confirmation, timers) => {
+    root.hidden = false;
+    const management = initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true);
+    management.setRuntime({ running: true, version: '26.7.28', workspaceRevision: 1, settingsRevision: 1, inbounds: 1, startedAt: '2026-12-09T01:00:00Z' }, Date.now());
+    management.render('clients');
+    await settle();
+    const poll = timers.find(timer => timer.delay === 5000)!;
+    const html = () => root.querySelector('#list-content').innerHTML;
+
+    // 1. 停机态下首次读取失败且输入框聚焦：后续停机轮询即使 traffic 先返回，IP GET 恢复成功仍必须清除错误并解锁保存。
+    getIP = () => Response.json({ error: 'first failed while stopped' }, { status: 500 });
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const stoppedModal = dialogs.at(-1)!;
+    assert.match(stoppedModal.innerHTML, /first failed while stopped/);
+    const limitFocus = stoppedModal.querySelector('[data-ip-limit]');
+    limitFocus.dataset.ipLimit = '';
+    stoppedModal.contains = ((el: unknown) => el === limitFocus) as unknown as () => boolean;
+    (document as unknown as { activeElement: unknown }).activeElement = limitFocus;
+    let finishSlowIP!: (res: Response) => void;
+    getIP = () => new Promise(resolve => { finishSlowIP = resolve; });
+    poll.callback(); await new Promise(resolve => setImmediate(resolve));
+    finishSlowIP(Response.json(onlineView)); await settle();
+    assert.doesNotMatch(stoppedModal.innerHTML, /first failed while stopped/);
+    assert.doesNotMatch(stoppedModal.innerHTML, /data-ip-save[^>]*disabled/);
+    (document as unknown as { activeElement: unknown }).activeElement = null;
+    stoppedModal.close(); await settle();
+
+    // 2. 在线恢复并选中 IP 时，无变化轮询不得重建 [data-ip-duration]；核心换代重启则撤下失效选中并阻止封禁 POST。
+    collecting = true;
+    getIP = () => Response.json(onlineView);
+    poll.callback(); await settle();
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const activeModal = dialogs.at(-1)!;
+    const ipBtn = new Control(); ipBtn.dataset.ip = '203.0.113.7';
+    activeModal.groups.set('[data-ip]', [ipBtn]);
+    activeModal.querySelector('[data-ip-refresh]').fire(); await settle();
+    ipBtn.fire();
+    const selectCtrl = activeModal.querySelector('[data-ip-duration]');
+    selectCtrl.dataset.ipDuration = '';
+    (document as unknown as { activeElement: unknown }).activeElement = selectCtrl;
+    activeModal.contains = ((el: unknown) => el === selectCtrl) as unknown as () => boolean;
+    poll.callback(); await settle();
+    assert.equal(activeModal.querySelector('[data-ip-duration]'), selectCtrl, '弹窗内容无变化时不得重建时长下拉框');
+    (document as unknown as { activeElement: unknown }).activeElement = null;
+    getIP = () => new Promise(() => {});
+    management.setRuntime({ running: true, version: '26.7.28', workspaceRevision: 1, settingsRevision: 1, inbounds: 1, startedAt: '2026-12-09T01:02:00Z' }, Date.now());
+    assert.doesNotMatch(activeModal.innerHTML, /id="ip-action-panel"/);
+    activeModal.querySelector('[data-ip-ban]')?.fire(); await settle();
+    assert.equal(banCalls, 0);
+    activeModal.close(); await settle();
+
+    // 3. 封禁 POST 尚未返回时关闭并重开弹窗（新 refresh GET 读到封禁前状态），随后慢 POST 成功仍必须更新已封禁 1 并撤下在线。
+    getIP = () => Response.json(onlineView);
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    const reopen1 = dialogs.at(-1)!;
+    const ipBtn2 = new Control(); ipBtn2.dataset.ip = '203.0.113.7';
+    reopen1.groups.set('[data-ip]', [ipBtn2]);
+    reopen1.querySelector('[data-ip-refresh]').fire(); await settle();
+    ipBtn2.fire();
+    let finishSlowBan!: (res: Response) => void;
+    doBan = () => { banCalls++; return new Promise(resolve => { finishSlowBan = resolve; }); };
+    reopen1.querySelector('[data-ip-ban]').fire(); await settle();
+    assert.equal(banCalls, 1);
+    reopen1.close(); await settle();
+    clickWorkspace(root, 'op', 'iplimit', id); await settle();
+    finishSlowBan(Response.json(bannedView)); await settle();
+    assert.match(html(), /0 \/ ∞ 在线 IP/);
+    assert.match(html(), /已封禁 1/);
+    assert.doesNotMatch(html(), /status-badge is-online/);
+    assert.match(dialogs.at(-1)!.innerHTML, /已封禁 <small>1<\/small>/);
+    dialogs.at(-1)!.close(); await settle();
+  });
 });

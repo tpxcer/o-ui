@@ -9,7 +9,7 @@ import { initCalendar } from './calendar.ts';
 import Sortable from 'sortablejs';
 import { mergeVisibleOrder, orderedRecords, type ListKind, type ListOrder } from './list-order.ts';
 import { initConnections } from './connections.ts';
-import { expiryLeft, formatBytes, inboundTrafficPeriod, onlineWindowMs, relativeTime, trafficChip, trafficPeriodHint, trafficPeriodLabel, trafficSpeedVisible, trafficStatus, usedBytes } from './traffic.ts';
+import { expiryLeft, formatBytes, inboundTrafficPeriod, relativeTime, trafficChip, trafficPeriodHint, trafficPeriodLabel, trafficSpeedVisible, trafficStatus, usedBytes } from './traffic.ts';
 import type { TrafficSnapshot } from './traffic.ts';
 import { newRealityConnection, nextRealityTarget, realityServerName, realityTargets, readSniffing, sniffingLabels } from './inbound-options.ts';
 import type { PanelTLSStatus } from './panel-settings.ts';
@@ -46,8 +46,8 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   let orderSaving = false, sortable: Sortable | null = null;
   let search = '', filter = 'all', inboundFilter = '';
   let traffic: TrafficSnapshot | null = null, trafficError = '', trafficLoading = false;
-  let ipLoading = false, metaLoading = false;
-  let ipMutationGen = 0, notifyMutationGen = 0;
+  let ipLoading = false, ipError = false, ipAwaitingFresh = false, ipMutating = 0, metaLoading = false;
+  let ipReadGen = 0, ipWriteGen = 0, notifyMutationGen = 0;
   let trafficClockOffset = 0;
   let lastSubSyncAt = 0, lastNotifySyncAt = 0;
   const syncTrafficClock = (serverTime?: string) => {
@@ -57,7 +57,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   };
   const serverNow = () => Date.now() + trafficClockOffset;
   type IPBan = { ip: string; until: string; manual?: boolean; permanent?: boolean; port?: number; protocol?: string };
-  type IPLimitView = { enforced: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[] }> };
+  type IPLimitView = { enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
   let ipView: IPLimitView | null = null;
   let ipDialogRefresh: (() => void) | null = null, ipDialogClock: (() => void) | null = null;
   let ipDialogGeneration = 0;
@@ -69,6 +69,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   const selected = new Set<string>();
   let speeds: Record<string, { up: number; down: number }> = {};
   let runtime: RuntimeStatus | null = null, runtimeAt = 0;
+  let lastRunningGen: { startedAt?: string; workspaceRevision: number } | null = null;
   let firewall: FirewallReport | null = null, firewallError = '', firewallBusy = '';
   let region = t('未知地区', 'Unknown region');
   const viewClient = (client: Client): Client => persistent ? { ...client, usedGB: Number(usedBytes(traffic, client.id) ?? 0n) / 1e9 } : client;
@@ -362,12 +363,54 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     });
     wireConnection(form);
   }
+  const trafficFresh = (now = serverNow()) => {
+    if (!persistent || !traffic?.collecting || trafficError || !traffic.sampledAt) return false;
+    const sampleAge = now - Date.parse(traffic.sampledAt);
+    return Number.isFinite(sampleAge) && sampleAge >= -5_000 && sampleAge <= 10_000;
+  };
+  const isIPFullyBanned = (item: Client, ip: string, bans: IPBan[]): boolean => {
+    const ipBans = bans.filter(ban => ban.ip === ip);
+    if (!ipBans.length) return false;
+    const viewEndpoints = ipView?.clients[item.id]?.endpoints;
+    const endpoints = viewEndpoints !== undefined
+      ? viewEndpoints.map(ep => ({ port: ep.port, protocol: ep.protocol.toLowerCase() }))
+      : (ipView?.endpointsKnown === false || !runtime?.running || runtime.workspaceRevision !== revision)
+        ? []
+        : clientInbounds(state, item)
+          .filter(inbound => inbound.enabled)
+          .map(inbound => ({ port: inbound.port, protocol: inbound.preset === 'hy2' ? 'udp' : 'tcp' }));
+    if (!endpoints.length) return true;
+    if (ipBans.some(ban => !ban.port || !ban.protocol)) return true;
+    return endpoints.every(endpoint =>
+      ipBans.some(ban => ban.port === endpoint.port && ban.protocol!.toLowerCase() === endpoint.protocol),
+    );
+  };
+  const activeOnlineIPs = (item: Client) => {
+    const view = ipView?.clients[item.id];
+    if (!view?.online?.length) return [];
+    const bans = view.banned ?? [];
+    const seen = new Set<string>();
+    return view.online.filter(entry => {
+      if (seen.has(entry.ip) || isIPFullyBanned(item, entry.ip, bans)) return false;
+      seen.add(entry.ip);
+      return true;
+    });
+  };
+  const ipSummaryText = (item: Client, now = serverNow()) => {
+    if (traffic !== null && !traffic.collecting && !trafficError) return `0 / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
+    if (!ipView || ipError || ipAwaitingFresh || !trafficFresh(now)) return `— / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
+    return `${activeOnlineIPs(item).length} / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
+  };
+  const ipBannedText = (item: Client) => {
+    const banned = new Set((ipView?.clients[item.id]?.banned ?? []).map(ban => ban.ip)).size;
+    return banned ? `${t('已封禁 ', 'Banned ')}${banned}` : '';
+  };
   // 同一入站端口的封禁在共享客户端间可见，操作前明确范围与时长。
   async function ipDialog(client: Client): Promise<void> {
     returnFocus = document.activeElement as HTMLElement;
     const generation = ++ipDialogGeneration;
-    let busy = false, ready = false, selected = '', minutes = '10', message = '', failed = false, selectionView: IPLimitView | null = null;
-    let clockOffset = 0, limitInput = String(client.ipLimit);
+    let busy = false, ready = false, requireManualRefresh = false, selected = '', minutes = '10', message = '', failed = false, selectionView: IPLimitView | null = null;
+    let clockOffset = 0, limitInput = String(client.ipLimit), lastRenderKey = '';
     const current = () => generation === ipDialogGeneration && modal.open;
     const validTime = (value: string) => { const ms = Date.parse(value); return Number.isFinite(ms) && ms > 0; };
     const time = (value: string) => new Date(value).toLocaleString(lang === 'en' ? 'en' : 'zh-CN', { hour12: false });
@@ -385,7 +428,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       if (!current()) return;
       modal.querySelectorAll<HTMLElement>('[data-ip-until]').forEach(item => { item.textContent = remaining(item.dataset.ipUntil!); });
     };
-    const render = () => {
+    const dialogSnapshot = () => {
       const view = ipView?.clients[client.id] ?? { online: [], banned: [], exempt: [] };
       const banned = [...new Set(view.banned.map(item => item.ip))].map(ip => {
         const group = view.banned.filter(item => item.ip === ip);
@@ -393,8 +436,24 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         const ports = [...new Set(group.map(item => `${item.port ?? '—'}/${(item.protocol ?? 'tcp').toUpperCase()}`))].join(', ');
         return { ...latest, ports };
       });
-      const bannedIPs = new Set(banned.map(item => item.ip));
-      const online = view.online.filter(item => !bannedIPs.has(item.ip));
+      const stopped = traffic !== null && !traffic.collecting && !trafficError;
+      const online = ipError || stopped || ipAwaitingFresh ? [] : activeOnlineIPs(client);
+      const key = JSON.stringify({
+        ready, failed, ipError, stopped, ipAwaitingFresh, selected,
+        rev: ipView?.revision ?? null, wsRev: ipView?.workspaceRevision ?? null, issue: ipView?.issue ?? '', enforced: ipView?.enforced ?? null,
+        online: online.map(o => [o.ip, o.lastSeen]),
+        banned: banned.map(b => [b.ip, b.until, b.permanent ?? false, b.manual ?? false]),
+      });
+      return { banned, online, key };
+    };
+    const render = () => {
+      let { banned, online, key } = dialogSnapshot();
+      if (selected && !online.some(item => item.ip === selected) && !banned.some(item => item.ip === selected)) {
+        selected = '';
+        selectionView = null;
+        ({ banned, online, key } = dialogSnapshot());
+      }
+      lastRenderKey = key;
       const list = (items: string[], empty: string) => items.length ? `<ul class="ip-list">${items.join('')}</ul>` : `<p class="form-hint ip-empty">${empty}</p>`;
       const row = (ip: string, tone: string, status: string, detail: string) => `<li class="ip-card ip-${tone}${selected === ip ? ' is-selected' : ''}"><div class="ip-card-heading"><button type="button" class="ip-address" data-ip="${esc(ip)}" aria-expanded="${selected === ip}" aria-controls="ip-action-panel" ${busy || !ready ? 'disabled' : ''}><code>${esc(ip)}</code><span class="ip-manage-label">${t('管理', 'Manage')}</span></button><span class="ip-badge">${status}</span></div><div class="ip-detail">${detail}</div></li>`;
       const deadline = (item: IPBan, label: string) => item.permanent ? `<strong>${t('永久封禁 · 需手动解封', 'Permanent ban · manual unban required')}</strong>` : `<span data-ip-until="${esc(item.until)}">${remaining(item.until)}</span><span>${label}${time(item.until)}</span>`;
@@ -407,6 +466,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         <p class="form-hint">${t('0 表示不限，最多 10000；仅修改当前客户端（双栈设备可能同时使用 IPv4 与 IPv6 两个源 IP）。保存后立即生效，代理连接可能短暂中断。', '0 means unlimited, up to 10000; changes this client only (dual-stack devices may use both IPv4 and IPv6 source IPs). Saving applies immediately and may briefly interrupt proxy connections.')}</p></section>
         <p class="form-hint">${t('点击 IP 管理；到期后通常在 10 秒内自动解封。', 'Click an IP to manage it. Expired bans are normally removed within 10 seconds.')}</p>
         ${changedWorkspace ? `<p class="form-error">${t('客户端配置已变化，请关闭弹窗并重新读取列表后操作。', 'Client settings changed; close this dialog and reload the list before acting.')}</p>` : ''}
+        ${ipError && !failed ? `<p class="form-error">${t('在线 IP 状态读取失败，当前显示可能已过期，请点击刷新状态重试。', 'Failed to read online IP status; the view may be stale. Click Refresh status to retry.')}</p>` : ''}
         ${ipView?.issue ? `<p class="form-error">${esc(ipView.issue)}</p>` : ipView && !ipView.enforced ? `<p class="form-error">${t('防火墙助手不可用，请更新安装后重试。', 'The firewall helper is unavailable; update the installation and retry.')}</p>` : ''}
         <h3>${t('在线', 'Online')} <small>${online.length}</small></h3>${list(online.map(item => row(item.ip, 'online', t('在线', 'Online'), `<span>${validTime(item.lastSeen) ? `${t('最近新连接 ', 'Last new connection ')}${time(item.lastSeen)}` : t('最近新连接 未知', 'Last new connection unknown')}</span>`)), t('当前没有未封禁的在线 IP。', 'No unblocked IP is online.'))}
         <h3>${t('已封禁', 'Banned')} <small>${banned.length}</small></h3>${list(banned.map(item => row(item.ip, item.permanent || Date.parse(item.until) > now() ? 'banned' : 'pending', item.permanent || Date.parse(item.until) > now() ? t('已封禁', 'Banned') : t('待解封', 'Unban pending'), `<span>${item.manual ? t('手动封禁', 'Manual ban') : t('超限自动封禁', 'Automatic limit ban')} · ${esc(item.ports)}</span>${deadline(item, t('解封时间 ', 'Unban at '))}`)), t('没有被封禁的 IP。', 'No IP is banned.'))}
@@ -462,47 +522,108 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         submitting = false; busy = false; pendingNotice = ''; renderList(); updateApplicationStatus();
       }
       if (saved) {
-        ipMutationGen++;
-        try { ipView = await api<IPLimitView>('runtime/iplimit'); }
-        catch { ready = false; message += t(' IP 状态读取失败，请刷新状态。', ' IP status could not be read; refresh the status.'); }
+        const readGen = ++ipReadGen, writeGen = ipWriteGen;
+        ipMutating++;
+        try {
+          const next = await api<IPLimitView>('runtime/iplimit');
+          if (readGen === ipReadGen && writeGen === ipWriteGen) {
+            ipReadGen++;
+            ipView = next; ipError = false;
+            if (!traffic || traffic.collecting) ipAwaitingFresh = false;
+            patchClientView();
+          }
+        } catch {
+          if (readGen === ipReadGen && writeGen === ipWriteGen) {
+            ipReadGen++;
+            ipError = true; patchClientView();
+          }
+          if (current()) { ready = false; requireManualRefresh = true; message += t(' IP 状态读取失败，请刷新状态。', ' IP status could not be read; refresh the status.'); }
+        } finally { ipMutating--; }
       }
       if (current()) render();
     }
     async function refresh(): Promise<void> {
       if (busy) return;
-      busy = true; ready = false; failed = false; message = t('正在读取…', 'Loading…'); render();
+      busy = true; ready = false; requireManualRefresh = false; failed = false; message = t('正在读取…', 'Loading…'); render();
+      const readGen = ++ipReadGen, writeGen = ipWriteGen;
+      ipMutating++;
       try {
         const next = await api<IPLimitView>('runtime/iplimit');
+        let accepted = false;
+        if (readGen === ipReadGen && writeGen === ipWriteGen) {
+          ipReadGen++;
+          ipView = next; ipError = false;
+          if (!traffic || traffic.collecting) ipAwaitingFresh = false;
+          accepted = true;
+          patchClientView();
+        }
         if (!current()) return;
-        ipMutationGen++;
-        ipView = next; clockOffset = Date.parse(next.serverTime) - Date.now(); if (!Number.isFinite(clockOffset)) clockOffset = 0;
-        ready = true; message = '';
-      } catch (reason) { if (!current()) return; failed = true; message = (reason as Error).message; }
-      finally { if (current()) { busy = false; render(); } }
+        clockOffset = Date.parse(next.serverTime) - Date.now(); if (!Number.isFinite(clockOffset)) clockOffset = 0;
+        ready = accepted; message = '';
+      } catch (reason) {
+        if (readGen === ipReadGen && writeGen === ipWriteGen) {
+          ipReadGen++;
+          ipError = true; patchClientView();
+        }
+        if (!current()) return;
+        failed = true; message = (reason as Error).message;
+      }
+      finally { ipMutating--; if (current()) { busy = false; render(); } }
     }
     async function change(action: 'ban' | 'unban'): Promise<void> {
       if (busy || !ready || !selected || !selectionView || !ipView?.enforced || reloadRequired || ipView.workspaceRevision !== revision) return;
+      const bannedEntry = ipView?.clients[client.id]?.banned?.some(item => item.ip === selected);
+      const stopped = traffic !== null && !traffic.collecting && !trafficError;
+      if (action === 'ban' && !bannedEntry && (ipError || ipAwaitingFresh || stopped || !activeOnlineIPs(client).some(item => item.ip === selected))) return;
       const request = { clientId: client.id, ip: selected, minutes: Number(minutes), confirm: true, revision: selectionView.revision, workspaceRevision: revision };
       busy = true; failed = false; message = t('正在执行…', 'Applying…'); render();
+      const writeGen = ++ipWriteGen, readBefore = ++ipReadGen;
+      ipMutating++;
       try {
         const result = await api<IPLimitView>(`runtime/iplimit/${action}`, jsonBody('POST', request));
+        if (writeGen === ipWriteGen) {
+          const noInterrupt = readBefore === ipReadGen;
+          ipWriteGen++;
+          ipReadGen++;
+          ipView = result; ipError = false;
+          if (noInterrupt && (!traffic || traffic.collecting)) ipAwaitingFresh = false;
+          if (!current()) ipDialogRefresh?.();
+          patchClientView();
+        }
         if (!current()) return;
-        ipMutationGen++;
-        ipView = result; selected = ''; message = action === 'ban' ? t('封禁已生效。', 'Ban applied.') : t('已取消封禁，恢复正常状态。', 'Ban removed; normal status restored.');
-      } catch (reason) { if (!current()) return; ready = false; failed = true; message = (reason as Error).message + t(' 请刷新状态后再操作。', ' Refresh the status before trying again.'); }
-      finally { if (current()) { busy = false; render(); } }
+        selected = ''; message = action === 'ban' ? t('封禁已生效。', 'Ban applied.') : t('已取消封禁，恢复正常状态。', 'Ban removed; normal status restored.');
+      } catch (reason) { if (!current()) return; ready = false; requireManualRefresh = true; failed = true; message = (reason as Error).message + t(' 请刷新状态后再操作。', ' Refresh the status before trying again.'); }
+      finally { ipMutating--; if (current()) { busy = false; render(); } }
     }
     render();
     if (!modal.open) modal.showModal();
     ipDialogRefresh = () => {
-      if (!current() || busy || selected || !ready || document.activeElement?.hasAttribute('data-ip-limit')) return;
+      if (!current() || busy || requireManualRefresh) return;
+      const wasReady = ready;
+      if (!ready) {
+        if (!ipView || ipError) return;
+        clockOffset = Date.parse(ipView.serverTime) - Date.now();
+        if (!Number.isFinite(clockOffset)) clockOffset = 0;
+        ready = true; failed = false; message = '';
+      }
       const active = document.activeElement as HTMLElement | null, focused = !!active && modal.contains(active);
-      const focusedIP = active?.dataset.ip, closing = active?.hasAttribute('data-close');
+      const editingLimit = !!active?.hasAttribute('data-ip-limit');
+      const { key: nextKey } = dialogSnapshot();
+      if (wasReady && nextKey === lastRenderKey) return;
+      const selStart = editingLimit ? (active as HTMLInputElement).selectionStart : null;
+      const selEnd = editingLimit ? (active as HTMLInputElement).selectionEnd : null;
+      const focusedIP = active?.dataset.ip;
+      const focusAttr = ['data-ip-limit', 'data-ip-duration', 'data-ip-ban', 'data-ip-unban', 'data-ip-cancel', 'data-ip-refresh', 'data-ip-save', 'data-close'].find(attr => active?.hasAttribute(attr));
       const scroll = modal.querySelector('.edit-body')!.scrollTop;
       render(); modal.querySelector('.edit-body')!.scrollTop = scroll;
       if (focused) {
-        const target = focusedIP ? [...modal.querySelectorAll<HTMLButtonElement>('[data-ip]')].find(item => item.dataset.ip === focusedIP) : null;
-        (target ?? modal.querySelector<HTMLButtonElement>(closing ? '[data-close]' : '[data-ip-refresh]'))?.focus({ preventScroll: true });
+        const target = focusedIP
+          ? [...modal.querySelectorAll<HTMLButtonElement>('[data-ip]')].find(item => item.dataset.ip === focusedIP)
+          : focusAttr ? modal.querySelector<HTMLElement>(`[${focusAttr}]`) : null;
+        (target ?? modal.querySelector<HTMLButtonElement>('[data-ip-refresh]'))?.focus({ preventScroll: true });
+        if (editingLimit && target && 'setSelectionRange' in target && selStart !== null && selEnd !== null) {
+          try { (target as HTMLInputElement).setSelectionRange(selStart, selEnd); } catch {}
+        }
       }
     };
     ipDialogClock = clock;
@@ -581,16 +702,17 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   }
   const ipCell = (item: Client) => {
     if (!persistent) return item.ipLimit ? `${item.ipLimit} ${t('个 IP', 'IPs')}` : t('IP 不限', 'Unlimited IPs');
-    const view = ipView?.clients[item.id], online = view?.online.length ?? 0, banned = new Set(view?.banned.map(item => item.ip) ?? []).size;
-    return `<button class="text-button" data-op="iplimit" data-id="${esc(item.id)}">${online} / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}</button>${banned ? `<small class="table-secondary danger-text">${t('已封禁 ', 'Banned ')}${banned}</small>` : ''}`;
+    const bannedText = ipBannedText(item);
+    return `<button class="text-button" data-op="iplimit" data-id="${esc(item.id)}">${ipSummaryText(item)}</button>${bannedText ? `<small class="table-secondary danger-text" data-ip-banned>${bannedText}</small>` : ''}`;
   };
   const rowActions = (item: Client | Inbound, type: 'inbound' | 'client') => `<div class="row-actions">${type === 'client' && persistent ? `<button class="icon-button" data-op="connection" data-id="${esc(item.id)}" aria-label="${t('连接信息', 'Connection info')} ${esc(item.name)}" title="${t('连接信息', 'Connection info')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('qr-code')}</button>` : ''}<button class="icon-button" data-op="edit-${type}" data-id="${esc(item.id)}" aria-label="${type === 'inbound' ? t('编辑入站', 'Edit inbound') : t('编辑客户端', 'Edit client')} ${esc(item.name)}" title="${t('编辑', 'Edit')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('pencil')}</button>${type === 'inbound' ? `<button class="icon-button power-toggle${item.enabled ? ' is-on' : ''}" data-op="toggle-${type}" data-id="${esc(item.id)}" aria-pressed="${item.enabled}" aria-label="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')} ${esc(item.name)}" title="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('power')}</button>` : ''}<button class="icon-button danger-icon" data-op="delete-${type}" data-id="${esc(item.id)}" aria-label="${type === 'inbound' ? t('删除入站', 'Delete inbound') : t('删除客户端', 'Delete client')} ${esc(item.name)}" title="${t('删除', 'Delete')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('trash-2')}</button></div>`;
-  // OUI的在线判定：启用且最近2分钟内有流量；核心未采集时一律离线；以服务器校准时间消除时钟偏差并拒绝对未来时间戳的误判。
+  // 在线判定与活跃在线 IP 同源：客户端可用、核心采集中且采样新鲜、IP 状态读取正常、非重启等待期且存在至少 1 个未封禁在线 IP。
   const isOnline = (item: Client) => {
-    const at = traffic?.lastOnline?.[item.id], now = serverNow();
-    if (!at || !traffic?.collecting || trafficError || !traffic.sampledAt) return false;
-    const sampleAge = now - Date.parse(traffic.sampledAt), lastAge = now - Date.parse(at);
-    return clientStatus(viewClient(item), clientInbounds(state, item), now) === t('可用', 'Available') && persistent && Number.isFinite(sampleAge) && sampleAge >= -5_000 && sampleAge <= 10_000 && Number.isFinite(lastAge) && lastAge >= -5_000 && lastAge <= onlineWindowMs;
+    const now = serverNow();
+    return trafficFresh(now)
+      && !!ipView && !ipError && !ipAwaitingFresh
+      && clientStatus(viewClient(item), clientInbounds(state, item), now) === t('可用', 'Available')
+      && activeOnlineIPs(item).length > 0;
   };
   // 入站状态点：停用灰色，启用绿色；有关联客户端在线时加心跳动画。
   const inboundDot = (item: Inbound) => {
@@ -685,7 +807,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         return `<tr data-client-row="${esc(item.id)}">${selectCell(item)}<td data-label="${t('客户端 / 入站', 'Client / inbound')}"><div class="client-identity"><label class="switch" title="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')}"><input type="checkbox" data-toggle-client="${esc(item.id)}" ${item.enabled ? 'checked' : ''} ${loading || submitting || reloadRequired ? 'disabled' : ''} aria-label="${t('启用客户端', 'Enable client')} ${esc(item.name)}"><span aria-hidden="true"></span></label><div class="client-identity-text"><div class="client-name-line"><strong class="record-name">${esc(item.name)}</strong><span data-client-chain="${esc(item.id)}">${chainBadge(item)}</span></div>${chips}</div></div></td>
           <td data-label="${t('最近上线', 'Last online')}" data-client-last>${lastOnlineCell(item)}</td>
           <td data-label="${t('流量', 'Traffic')}" data-client-traffic>${trafficCell(item)}</td>
-          <td data-label="${t('IP / 订阅', 'IP / subscription')}" data-client-ip>${ipCell(item)}<small class="table-secondary">${subscriptionLabel(item)}</small></td>
+          <td data-label="${t('IP / 订阅', 'IP / subscription')}" data-client-ip>${ipCell(item)}<small class="table-secondary" data-ip-sub>${subscriptionLabel(item)}</small></td>
           <td data-label="${t('到期', 'Expiry')}" data-client-expiry>${expiryCell(item, now)}</td>${persistent ? `<td data-label="${t('TG 上线通知', 'TG online alerts')}" data-client-notify>${notifyCell(item)}</td>` : ''}<td data-label="${t('操作', 'Actions')}">${rowActions(item, 'client')}</td></tr>`;
       }).join('')}</tbody></table>` : (page === 'inbounds' ? state.inbounds : state.clients).length === 0 ? `<div class="empty-state">${icon(page === 'inbounds' ? 'log-in' : 'users')}<h2>${page === 'inbounds' ? t('还没有入站', 'No inbounds yet') : t('还没有客户端', 'No clients yet')}</h2><p>${page === 'inbounds' ? t('用右上角的“添加入站”或“一键创建”开始。', 'Start with Add inbound or Quick create at the top right.') : t('先创建入站，再为它添加客户端。', 'Create an inbound first, then add clients to it.')}</p></div>`
       : `<div class="empty-state">${icon('search')}<h2>${page === 'inbounds' ? t('没有匹配的入站', 'No matching inbounds') : t('没有匹配的客户端', 'No matching clients')}</h2><p>${t('试试其他关键词或清除筛选。', 'Try other keywords or clear the filters.')}</p><button class="secondary-button" data-clear>${t('清除搜索与筛选', 'Clear search and filters')}</button></div>`;
@@ -924,7 +1046,33 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
           const expiryTarget = row.querySelector<HTMLElement>('[data-client-expiry]');
           if (expiryTarget) expiryTarget.innerHTML = expiryCell(item, now);
           const ipTarget = row.querySelector<HTMLElement>('[data-client-ip]');
-          if (ipTarget && !ipTarget.contains(document.activeElement)) ipTarget.innerHTML = `${ipCell(item)}<small class="table-secondary">${subscriptionLabel(item)}</small>`;
+          if (ipTarget) {
+            const ipButton = ipTarget.querySelector<HTMLElement>('[data-op="iplimit"]');
+            const subEl = ipTarget.querySelector<HTMLElement>('[data-ip-sub]');
+            if (ipButton && subEl) {
+              const summary = ipSummaryText(item, now);
+              if (ipButton.textContent !== summary) ipButton.textContent = summary;
+              if (subEl.textContent !== subscriptionLabel(item)) subEl.textContent = subscriptionLabel(item);
+              const bannedText = ipBannedText(item);
+              const existingBanned = ipTarget.querySelector<HTMLElement>('[data-ip-banned]');
+              if (bannedText) {
+                if (existingBanned) {
+                  if (existingBanned.textContent !== bannedText) existingBanned.textContent = bannedText;
+                } else {
+                  const badge = document.createElement('small');
+                  badge.className = 'table-secondary danger-text';
+                  badge.setAttribute('data-ip-banned', '');
+                  badge.textContent = bannedText;
+                  if (ipTarget.insertBefore) ipTarget.insertBefore(badge, subEl);
+                  else ipTarget.append?.(badge);
+                }
+              } else {
+                existingBanned?.remove();
+              }
+            } else if (!ipTarget.contains(document.activeElement)) {
+              ipTarget.innerHTML = `${ipCell(item)}<small class="table-secondary" data-ip-sub>${subscriptionLabel(item)}</small>`;
+            }
+          }
           const notifyTarget = row.querySelector<HTMLElement>('[data-client-notify]');
           const notifyBusy = notifyTarget?.querySelector('[aria-busy="true"]');
           if (notifyTarget && !notifyBusy && !notifyTarget.contains(document.activeElement)) {
@@ -940,16 +1088,23 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     root.querySelectorAll<HTMLElement>('[data-inbound-dot]').forEach(dot => { const item = inboundById.get(dot.dataset.inboundDot!); if (item) dot.outerHTML = inboundDot(item); });
   }
   async function refreshClientIp(): Promise<void> {
-    if (ipLoading || page !== 'clients' || document.hidden || root.hidden) return;
+    if (ipLoading || ipMutating > 0 || document.hidden || root.hidden) return;
     ipLoading = true;
-    const gen = ipMutationGen;
+    const readGen = ipReadGen, writeGen = ipWriteGen;
     try {
       const nextIp = await api<IPLimitView>('runtime/iplimit');
-      if (gen !== ipMutationGen) return;
+      if (readGen !== ipReadGen || writeGen !== ipWriteGen || ipMutating > 0) return;
       ipView = nextIp;
+      ipError = false;
+      if (!traffic || traffic.collecting) ipAwaitingFresh = false;
       ipDialogRefresh?.();
       patchClientView();
-    } catch { /* 保留上次 IP 快照，不阻塞流量刷新。 */ }
+    } catch {
+      if (readGen !== ipReadGen || writeGen !== ipWriteGen || ipMutating > 0) return;
+      ipError = true;
+      ipDialogRefresh?.();
+      patchClientView();
+    }
     finally { ipLoading = false; }
   }
   async function refreshClientMeta(): Promise<void> {
@@ -970,8 +1125,8 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   }
   async function refreshTraffic(): Promise<void> {
     if (trafficLoading || document.hidden || root.hidden) return;
+    void refreshClientIp();
     if (page === 'clients') {
-      void refreshClientIp();
       void refreshClientMeta();
     }
     trafficLoading = true;
@@ -979,6 +1134,12 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       const previous = traffic;
       traffic = await api<TrafficSnapshot>('runtime/traffic'); trafficError = '';
       syncTrafficClock(traffic.serverTime);
+      if (!traffic.collecting) {
+        if (!ipAwaitingFresh || previous?.collecting !== false) ipReadGen++;
+        ipAwaitingFresh = true;
+      } else if (ipAwaitingFresh && !ipLoading && ipMutating === 0) {
+        void refreshClientIp();
+      }
       const seconds = previous?.sampledAt && traffic.sampledAt ? (Date.parse(traffic.sampledAt) - Date.parse(previous.sampledAt)) / 1000 : 0;
       speeds = {};
       if (seconds > 0 && seconds <= 30) {
@@ -996,6 +1157,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       const now = serverNow();
       const label = root.querySelector('#traffic-status'); if (label) label.textContent = trafficStatus(traffic, trafficError, now);
       updateApplicationStatus();
+      ipDialogRefresh?.();
       patchClientView();
     }
   }
@@ -1003,5 +1165,35 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     window.setInterval(() => { void refreshTraffic(); }, 5000);
     window.setInterval(() => { if (!root.hidden && !document.hidden) { updateApplicationStatus(); ipDialogClock?.(); } }, 1000);
   }
-  return { render(next) { if (page !== next) { search = ''; filter = 'all'; selected.clear(); if (next === 'inbounds') inboundFilter = ''; if (next === 'clients') { lastSubSyncAt = 0; lastNotifySyncAt = 0; } } page = next; renderList(); if (next === 'clients') void refreshChains(); if (!loaded) void load(); if (persistent) void refreshTraffic(); }, setRuntime(status, at) { runtime = status; runtimeAt = at; updateApplicationStatus(); } };
+  return {
+    render(next) { if (page !== next) { search = ''; filter = 'all'; selected.clear(); if (next === 'inbounds') inboundFilter = ''; if (next === 'clients') { lastSubSyncAt = 0; lastNotifySyncAt = 0; } } page = next; renderList(); if (next === 'clients') void refreshChains(); if (!loaded) void load(); if (persistent) void refreshTraffic(); },
+    setRuntime(status, at) {
+      const prevRunning = !!runtime?.running;
+      const restarted = !!status && (
+        !status.running
+        || (!!lastRunningGen && (
+          status.workspaceRevision !== lastRunningGen.workspaceRevision
+          || (!!status.startedAt && status.startedAt !== lastRunningGen.startedAt)
+          || (!lastRunningGen.startedAt && !!status.startedAt)
+        ))
+      );
+      if (status?.running) {
+        lastRunningGen = { startedAt: status.startedAt, workspaceRevision: status.workspaceRevision };
+      } else if (status) {
+        lastRunningGen = null;
+      }
+      runtime = status; runtimeAt = at;
+      if (restarted) {
+        ipAwaitingFresh = true;
+        ipReadGen++;
+        if (status.running && !root.hidden && !document.hidden) void refreshClientIp();
+        ipDialogRefresh?.();
+        patchClientView();
+      } else if (prevRunning !== !!status?.running) {
+        ipDialogRefresh?.();
+        patchClientView();
+      }
+      updateApplicationStatus();
+    },
+  };
 }

@@ -658,3 +658,87 @@ func TestAutoBanRollbackDedupeManualPreservationAndNonBlockingView(t *testing.T)
 		t.Fatalf("unpersisted auto-ban rules were not rolled back: %+v", rules)
 	}
 }
+
+func TestIPLimitSnapshotIsolatedByEngineGen(t *testing.T) {
+	l := newIPLimiter()
+	g1 := engineGen{running: true, file: "/tmp/xray-1.json", wsRev: 5, startedAt: time.Unix(1700000000, 0)}
+	g0 := engineGen{}
+	g2 := engineGen{running: true, file: "/tmp/xray-1.json", wsRev: 5, startedAt: time.Unix(1700000005, 0)}
+	g3 := engineGen{running: true, file: "/tmp/xray-1.json", wsRev: 6, startedAt: time.Unix(1700000000, 0)}
+	l.mu.Lock()
+	l.online = map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: time.Unix(1700000001, 0)}}}
+	l.onlineGen = g1
+	l.issue = "warn"
+	l.mu.Unlock()
+
+	if snap, issue := l.snapshotFor(g0); len(snap) != 0 || issue != "warn" {
+		t.Fatalf("stopped engine generation must hide previous online snapshot, got snap=%+v issue=%q", snap, issue)
+	}
+	if snap, _ := l.snapshotFor(g2); len(snap) != 0 {
+		t.Fatalf("restarted engine generation must hide previous online snapshot, got %+v", snap)
+	}
+	if snap, _ := l.snapshotFor(g3); len(snap) != 0 {
+		t.Fatalf("different workspace revision must hide previous online snapshot, got %+v", snap)
+	}
+	if snap, issue := l.snapshotFor(g1); len(snap["client-a"]) != 1 || issue != "warn" {
+		t.Fatalf("matching engine generation should expose snapshot, got snap=%+v issue=%q", snap, issue)
+	}
+}
+
+func TestIPLimitViewExposesAppliedEndpointsOnlyWhenKnown(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	targets := map[string]ipLimitTarget{
+		"client-a": {
+			Name:      "client-a",
+			Limit:     1,
+			Endpoints: []ipEndpoint{{Port: 18443, Protocol: "tcp"}},
+		},
+	}
+	payload := buildIPLimitViewPayload(
+		map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: now}}},
+		"",
+		ipLimitRecord{Bans: []ipBan{{ClientID: "client-a", IP: "203.0.113.7", Port: 18443, Protocol: "tcp", Until: now.Add(time.Minute)}}},
+		3,
+		2,
+		targets,
+		true,
+		true,
+		now,
+	)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		EndpointsKnown bool `json:"endpointsKnown"`
+		Clients        map[string]struct {
+			Endpoints []ipLimitEndpointView `json:"endpoints"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	got := decoded.Clients["client-a"].Endpoints
+	if !decoded.EndpointsKnown || len(got) != 1 || got[0].Port != 18443 || got[0].Protocol != "tcp" {
+		t.Fatalf("expected endpointsKnown=true and only applied endpoint 18443/tcp, got known=%v endpoints=%+v", decoded.EndpointsKnown, got)
+	}
+
+	unknown := buildIPLimitViewPayload(
+		map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: now}}},
+		"",
+		ipLimitRecord{},
+		3,
+		2,
+		targets,
+		false,
+		true,
+		now,
+	)
+	rawUnknown, err := json.Marshal(unknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawUnknown), `"endpointsKnown":false`) || strings.Contains(string(rawUnknown), `"endpoints"`) {
+		t.Fatalf("unknown endpoints must expose endpointsKnown=false and omit endpoints: %s", string(rawUnknown))
+	}
+}

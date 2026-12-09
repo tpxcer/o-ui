@@ -58,9 +58,10 @@ type trackedIP struct{ first, lastOnline time.Time }
 
 type ipLimiter struct {
 	opMu       sync.Mutex   // 串行化采样封禁与手动封禁/解封，不阻塞只读状态查询
-	mu         sync.RWMutex // 仅保护内存快照 online 与 issue，严禁跨外部命令或数据库I/O持有
+	mu         sync.RWMutex // 仅保护内存快照 online、onlineGen 与 issue，严禁跨外部命令或数据库I/O持有
 	tracked    map[string]map[string]trackedIP
 	online     map[string][]onlineIP
+	onlineGen  engineGen
 	notified   map[string]time.Time
 	synced     bool
 	reasserted time.Time
@@ -77,9 +78,18 @@ func (l *ipLimiter) setIssue(issue string) {
 	l.mu.Unlock()
 }
 
-func (l *ipLimiter) snapshot() (map[string][]onlineIP, string) {
+func (l *ipLimiter) issueText() string {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	return l.issue
+}
+
+func (l *ipLimiter) snapshotFor(current engineGen) (map[string][]onlineIP, string) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.onlineGen.same(current) {
+		return map[string][]onlineIP{}, l.issue
+	}
 	copied := make(map[string][]onlineIP, len(l.online))
 	for id, ips := range l.online {
 		copied[id] = append([]onlineIP(nil), ips...)
@@ -845,6 +855,7 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	l.mu.Lock()
 	if !keepPrevOnline {
 		l.online = nextOnline
+		l.onlineGen = beforeGen
 	}
 	l.issue = issue
 	l.mu.Unlock()
@@ -891,10 +902,49 @@ func (rt *Runtime) RunIPLimit(ctx context.Context) {
 	}
 }
 
+type ipLimitEndpointView struct {
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+}
+
 type ipLimitClientView struct {
-	Online []onlineIP `json:"online"`
-	Banned []ipBan    `json:"banned"`
-	Exempt []ipBan    `json:"exempt"`
+	Online    []onlineIP             `json:"online"`
+	Banned    []ipBan                `json:"banned"`
+	Exempt    []ipBan                `json:"exempt"`
+	Endpoints *[]ipLimitEndpointView `json:"endpoints,omitempty"`
+}
+
+func buildIPLimitViewPayload(online map[string][]onlineIP, issue string, record ipLimitRecord, revision, workspaceRevision int64, targets map[string]ipLimitTarget, endpointsKnown bool, enforced bool, now time.Time) map[string]any {
+	clients := map[string]*ipLimitClientView{}
+	get := func(id string) *ipLimitClientView {
+		if clients[id] == nil {
+			clients[id] = &ipLimitClientView{Online: []onlineIP{}, Banned: []ipBan{}, Exempt: []ipBan{}}
+		}
+		return clients[id]
+	}
+	for id, ips := range online {
+		get(id).Online = ips
+	}
+	bans, _ := dedupeIPBans(record.Bans, now)
+	for _, ban := range bans {
+		get(ban.ClientID).Banned = append(get(ban.ClientID).Banned, ban)
+		for id, target := range targets {
+			if id != ban.ClientID && target.matches(ban) {
+				get(id).Banned = append(get(id).Banned, ban)
+			}
+		}
+	}
+	if endpointsKnown {
+		for id, entry := range clients {
+			target := targets[id]
+			endpoints := make([]ipLimitEndpointView, 0, len(target.Endpoints))
+			for _, ep := range target.Endpoints {
+				endpoints = append(endpoints, ipLimitEndpointView{Port: ep.Port, Protocol: ep.Protocol})
+			}
+			entry.Endpoints = &endpoints
+		}
+	}
+	return map[string]any{"enforced": enforced, "issue": issue, "clients": clients, "endpointsKnown": endpointsKnown, "revision": revision, "workspaceRevision": workspaceRevision, "serverTime": now}
 }
 
 func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
@@ -907,36 +957,17 @@ func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
 		if err != nil {
 			return nil, err
 		}
-		online, issue := rt.iplimit.snapshot()
+		online, issue := rt.iplimit.snapshotFor(rt.currentEngineGen())
 		targets, _, targetsOK := rt.activeIPLimitTargets(workspace)
+		endpointsKnown := targetsOK
 		if !targetsOK {
 			targets = ipLimitTargets(workspace.Data)
-		}
-		clients := map[string]*ipLimitClientView{}
-		get := func(id string) *ipLimitClientView {
-			if clients[id] == nil {
-				clients[id] = &ipLimitClientView{Online: []onlineIP{}, Banned: []ipBan{}, Exempt: []ipBan{}}
-			}
-			return clients[id]
-		}
-		for id, ips := range online {
-			get(id).Online = ips
-		}
-		now := time.Now()
-		bans, _ := dedupeIPBans(record.Bans, now)
-		for _, ban := range bans {
-			get(ban.ClientID).Banned = append(get(ban.ClientID).Banned, ban)
-			for id, target := range targets {
-				if id != ban.ClientID && target.matches(ban) {
-					get(id).Banned = append(get(id).Banned, ban)
-				}
-			}
 		}
 		helperErr := ipLimitHelperReady()
 		if helperErr != nil && issue == "" {
 			issue = helperErr.Error()
 		}
-		return map[string]any{"enforced": helperErr == nil, "issue": issue, "clients": clients, "revision": revision, "workspaceRevision": workspace.Revision, "serverTime": now}, nil
+		return buildIPLimitViewPayload(online, issue, record, revision, workspace.Revision, targets, endpointsKnown, helperErr == nil, time.Now()), nil
 	}
 	mux.HandleFunc("GET /api/runtime/iplimit", func(w http.ResponseWriter, r *http.Request) {
 		if rt == nil {
@@ -1045,13 +1076,12 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 			bans = append(bans, item)
 		}
 	}
-	l.mu.RLock()
-	for _, item := range l.online[request.ClientID] {
+	onlineSnap, _ := l.snapshotFor(rt.currentEngineGen())
+	for _, item := range onlineSnap[request.ClientID] {
 		if item.IP == request.IP {
 			known = true
 		}
 	}
-	l.mu.RUnlock()
 	if action == "unban" && !wasBanned {
 		return 404, i18n.New("没有这条封禁记录，可能已到期解封", "No such ban; it may have expired")
 	}
@@ -1119,8 +1149,7 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 			}
 			l.setIssue(err.Error())
 			if !rollback() {
-				_, issue := l.snapshot()
-				return 500, errors.New(issue)
+				return 500, errors.New(l.issueText())
 			}
 			return 502, err
 		}
@@ -1129,8 +1158,7 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 	data, _ := json.Marshal(ipLimitRecord{Bans: bans})
 	if _, err := rt.state.SaveDocument(ctx, ipLimitDocument, revision, data); err != nil {
 		if !rollback() {
-			_, issue := l.snapshot()
-			return 500, errors.New(issue)
+			return 500, errors.New(l.issueText())
 		}
 		return 500, i18n.New("IP操作未保存，已恢复原规则，请刷新后重试", "IP change was not saved; the previous rule was restored, refresh and retry")
 	}
