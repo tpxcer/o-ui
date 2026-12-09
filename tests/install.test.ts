@@ -144,6 +144,7 @@ if args == ['list', 'ruleset']:
     if data['nftables']: print('table inet existing { }')
     sys.exit(0)
 if args[:2] == ['-j', 'list']:
+    if os.environ.get('FAKE_NFT_READ_FAIL'): sys.exit(1)
     result = data
     if args[2] == 'chain':
         family, table, chain = args[3:]
@@ -155,16 +156,42 @@ if '--check' in args:
     sys.exit(1 if os.environ.get('FAKE_NFT_FAIL') == 'check' else 0)
 if os.environ.get('FAKE_NFT_FAIL') == 'apply': sys.exit(1)
 for line in text.splitlines():
+    if not line.strip(): continue
+    next_handle = max((e.get('rule', {}).get('handle', 0) for e in data['nftables']), default=0) + 1
+    if line == 'add table inet o_ui_iplimit':
+        if not any(e.get('table') == {'family': 'inet', 'name': 'o_ui_iplimit'} for e in data['nftables']):
+            data['nftables'].append({'table': {'family': 'inet', 'name': 'o_ui_iplimit'}})
+        continue
+    if line == 'add chain inet o_ui_iplimit input { type filter hook input priority -100; policy accept; }':
+        if not any(e.get('chain', {}).get('table') == 'o_ui_iplimit' and e.get('chain', {}).get('name') == 'input' for e in data['nftables']):
+            data['nftables'].append({'chain': {'family': 'inet', 'table': 'o_ui_iplimit', 'name': 'input', 'type': 'filter', 'hook': 'input', 'prio': -100, 'policy': 'accept'}})
+        continue
+    if line == 'delete table inet o_ui_iplimit':
+        data['nftables'] = [e for e in data['nftables'] if not (
+            e.get('table') == {'family': 'inet', 'name': 'o_ui_iplimit'}
+            or (e.get('chain', {}).get('family') == 'inet' and e.get('chain', {}).get('table') == 'o_ui_iplimit')
+            or (e.get('rule', {}).get('family') == 'inet' and e.get('rule', {}).get('table') == 'o_ui_iplimit')
+        )]
+        continue
+    m = re.fullmatch(r'add rule inet o_ui_iplimit input (ip|ip6) saddr (\\S+) (tcp|udp) dport ([0-9]+) (reject with tcp reset|drop) comment "([^"]+)"', line)
+    if m:
+        addr_proto, ip, proto, port, verdict, comment = m.groups()
+        v_expr = {'reject': {'type': 'tcp reset'}} if verdict.startswith('reject') else {'drop': None}
+        data['nftables'].append({'rule': {'family': 'inet', 'table': 'o_ui_iplimit', 'chain': 'input', 'handle': next_handle, 'comment': comment, 'expr': [{'match': {'op': '==', 'left': {'payload': {'protocol': addr_proto, 'field': 'saddr'}}, 'right': ip}}, {'match': {'op': '==', 'left': {'payload': {'protocol': proto, 'field': 'dport'}}, 'right': int(port)}}, v_expr]}})
+        continue
+    m = re.fullmatch(r'delete rule inet (host_hardening|o_ui_iplimit) input handle ([0-9]+)', line)
+    if m:
+        table_name, handle_str = m.groups()
+        data['nftables'] = [e for e in data['nftables'] if not (e.get('rule', {}).get('table') == table_name and e.get('rule', {}).get('handle') == int(handle_str))]
+        continue
     m = re.fullmatch(r'insert rule inet host_hardening input position ([0-9]+) (tcp|udp) dport ([0-9]+) counter accept comment "([^"]+)"', line)
     if m:
         handle, proto, port, comment = m.groups()
-        new = {'rule': {'family': 'inet', 'table': 'host_hardening', 'chain': 'input', 'handle': max(e.get('rule', {}).get('handle', 0) for e in data['nftables']) + 1, 'comment': comment, 'expr': [{'match': {'op': '==', 'left': {'payload': {'protocol': proto, 'field': 'dport'}}, 'right': int(port)}}, {'counter': {'packets': 0, 'bytes': 0}}, {'accept': None}]}}
+        new = {'rule': {'family': 'inet', 'table': 'host_hardening', 'chain': 'input', 'handle': next_handle, 'comment': comment, 'expr': [{'match': {'op': '==', 'left': {'payload': {'protocol': proto, 'field': 'dport'}}, 'right': int(port)}}, {'counter': {'packets': 0, 'bytes': 0}}, {'accept': None}]}}
         pos = next(i for i,e in enumerate(data['nftables']) if e.get('rule', {}).get('handle') == int(handle))
         data['nftables'].insert(pos, new)
     else:
-        m = re.fullmatch(r'delete rule inet host_hardening input handle ([0-9]+)', line)
-        if not m: sys.exit(2)
-        data['nftables'] = [e for e in data['nftables'] if e.get('rule', {}).get('handle') != int(m.group(1))]
+        sys.exit(2)
 path.write_text(json.dumps(data))
 PY`,
   sudo: `echo "sudo $*" >>"$FAKE_STATE/calls.log"`,
@@ -1262,12 +1289,65 @@ test('防火墙助手IP上限：严格校验，独立链挂在INPUT最前，封�
   assert.equal(box.helper(['flush']).status, 0);
   assert.equal(await box.log('ip6tables-rules'), 'INPUT -j o-ui-iplimit\n', 'flush只清空本链');
   await rename(join(box.bin, 'iptables'), join(box.bin, 'iptables.off'));
+  await rename(join(box.bin, 'nft'), join(box.bin, 'nft.off'));
   const missing = box.helper(['ban', '203.0.113.8', '50001', 'tcp']);
+  await rename(join(box.bin, 'nft.off'), join(box.bin, 'nft'));
   await rename(join(box.bin, 'iptables.off'), join(box.bin, 'iptables'));
-  assert.equal(missing.status, 3); assert.match(missing.out, /未找到iptables，未封禁/);
+  assert.equal(missing.status, 3); assert.match(missing.out, /未找到iptables.*未封禁/);
   assert.equal(box.helper(['ban', '203.0.113.9', '50001', 'tcp']).status, 0);
   assert.equal(box.run(['uninstall'], ['y', 'y', 'n']).status, 0);
   assert.equal(await box.log('iptables-rules'), 'INPUT -j o-ui-iplimit\n', '卸载时清空IP上限封禁');
+});
+
+test('防火墙助手原生nftables IP封禁：缺少ip(6)tables时回退inet o_ui_iplimit，幂等封禁解封清空并与host_hardening放行兼容', async () => {
+  const box = await nftSandbox();
+  await rename(join(box.bin, 'iptables'), join(box.bin, 'iptables.off'));
+  await rename(join(box.bin, 'ip6tables'), join(box.bin, 'ip6tables.off'));
+  const banV4 = box.helper(['ban', '203.0.113.7', '50001', 'tcp']);
+  assert.equal(banV4.status, 0, banV4.out); assert.match(banV4.out, /已封禁 203\.0\.113\.7 → 50001\/tcp（nft）/);
+  assert.equal(box.helper(['ban', '203.0.113.7', '50001', 'tcp']).status, 0, '重复封禁幂等');
+  assert.equal(box.helper(['ban', '2001:0db8::1', '50002', 'udp']).status, 0);
+  assert.equal(box.helper(['ban', '2001:db8::1', '50002', 'udp']).status, 0, 'IPv6压缩形式幂等');
+  const rulesAfterBan = JSON.parse(await box.log('nft.json')).nftables.filter((e: any) => e.rule?.table === 'o_ui_iplimit');
+  assert.equal(rulesAfterBan.length, 2);
+  // 存在原生nft封禁表时，host_hardening端口放行与撤销正常识别兼容
+  assert.equal(box.helper(['allow', '50574', 'udp']).status, 0, '兼容助手自身原生nft封禁表');
+  assert.equal(box.helper(['delete', '50574', 'udp']).status, 0);
+  // 解封单条与清空本表不影响host_hardening规则
+  assert.equal(box.helper(['unban', '203.0.113.7', '50001', 'tcp']).status, 0);
+  assert.equal(box.helper(['unban', '203.0.113.7', '50001', 'tcp']).status, 0);
+  assert.equal(JSON.parse(await box.log('nft.json')).nftables.filter((e: any) => e.rule?.table === 'o_ui_iplimit').length, 1);
+  assert.equal(box.helper(['flush']).status, 0);
+  assert.equal(JSON.parse(await box.log('nft.json')).nftables.filter((e: any) => (e.table?.name ?? e.chain?.table ?? e.rule?.table) === 'o_ui_iplimit').length, 0, 'flush彻底移除自有内存表与hook');
+  assert.equal(JSON.parse(await box.log('nft.json')).nftables.filter((e: any) => e.rule?.table === 'host_hardening').length, 2, 'flush不动host_hardening');
+  // 跨后端恢复：纯nft封禁后系统装回iptables，unban仍能同步清理旧nft规则并移除空表
+  assert.equal(box.helper(['ban', '203.0.113.8', '50001', 'tcp']).status, 0);
+  await rename(join(box.bin, 'iptables.off'), join(box.bin, 'iptables'));
+  assert.equal(box.helper(['unban', '203.0.113.8', '50001', 'tcp']).status, 0);
+  assert.equal(JSON.parse(await box.log('nft.json')).nftables.filter((e: any) => (e.table?.name ?? e.chain?.table ?? e.rule?.table) === 'o_ui_iplimit').length, 0, '装回iptables后unban同步清理遗留nft封禁');
+  await rename(join(box.bin, 'iptables'), join(box.bin, 'iptables.off'));
+  // 若外部存在同名非自有链或无所有权注释的规则，ban/flush与allow均明确拒绝而不误删外部对象
+  const tampered = JSON.parse(await box.log('nft.json'));
+  tampered.nftables.push(
+    { chain: { family: 'inet', table: 'o_ui_iplimit', name: 'input', type: 'filter', hook: 'input', prio: -100, policy: 'accept' } },
+    { rule: { family: 'inet', table: 'o_ui_iplimit', chain: 'input', handle: 99, expr: [{ match: { op: '==', left: { payload: { protocol: 'udp', field: 'dport' } }, right: 50574 } }, { drop: null }] } },
+  );
+  await writeFile(join(box.state, 'nft.json'), JSON.stringify(tampered));
+  assert.equal(box.helper(['ban', '203.0.113.7', '50001', 'tcp']).status, 1, '拒绝接管含外部规则的o_ui_iplimit');
+  assert.equal(box.helper(['flush']).status, 1, '拒绝清空含外部规则的o_ui_iplimit');
+  const rejected = box.helper(['allow', '50574', 'udp']);
+  assert.equal(rejected.status, 3); assert.match(rejected.out, /尚不支持的nftables INPUT拦截层/);
+  // 同表含外部 set/map 等对象时，flush 与 ban 也必须拒绝，不得 delete table 误删外部对象
+  const withForeignSet = JSON.parse(await box.log('nft.json'));
+  withForeignSet.nftables = withForeignSet.nftables.filter((e: any) => (e.rule?.table ?? '') !== 'o_ui_iplimit');
+  withForeignSet.nftables.push({ set: { family: 'inet', table: 'o_ui_iplimit', name: 'external_set', type: 'ipv4_addr' } });
+  await writeFile(join(box.state, 'nft.json'), JSON.stringify(withForeignSet));
+  assert.equal(box.helper(['flush']).status, 1, '拒绝删除含外部set的o_ui_iplimit表');
+  assert.equal(box.helper(['ban', '203.0.113.7', '50001', 'tcp']).status, 1, '拒绝修改含外部set的o_ui_iplimit表');
+  // nft ruleset 读取失败时，flush 与跨后端 unban 不得静默返回成功
+  assert.equal(box.helper(['flush'], { FAKE_NFT_READ_FAIL: '1' }).status, 1, 'nft读取失败时flush应报错');
+  await rename(join(box.bin, 'iptables.off'), join(box.bin, 'iptables'));
+  assert.equal(box.helper(['unban', '203.0.113.8', '50001', 'tcp'], { FAKE_NFT_READ_FAIL: '1' }).status, 1, 'nft读取失败时unban应报错');
 });
 
 test('防火墙助手端口跳跃：严格校验，nat表独立链挂在PREROUTING，转发不重复，撤销与清空只动本链，卸载时清空', async () => {

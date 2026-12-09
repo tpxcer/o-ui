@@ -286,8 +286,8 @@ func (rt *Runtime) onlineIPs(clientID string) []string {
 	if rt.iplimit == nil {
 		return nil
 	}
-	rt.iplimit.mu.Lock()
-	defer rt.iplimit.mu.Unlock()
+	rt.iplimit.mu.RLock()
+	defer rt.iplimit.mu.RUnlock()
 	ips := []string{}
 	for _, item := range rt.iplimit.online[clientID] {
 		ips = append(ips, item.IP)

@@ -27,13 +27,15 @@ type clientLimit struct {
 	ExpiresAt *int64 `json:"expiresAt"`
 }
 type runtimePolicy struct {
-	Clients map[string]clientLimit `json:"clients"`
+	Clients     map[string]clientLimit   `json:"clients"`
+	IPLimits    map[string]ipLimitTarget `json:"ipLimits,omitempty"`
+	HasIPLimits bool                     `json:"hasIPLimits,omitempty"`
 }
 
 func quotaBytes(gb float64) uint64 { return uint64(math.Ceil(gb * 1e9)) }
 
 func policyFor(draft workspaceDraft) runtimePolicy {
-	policy := runtimePolicy{Clients: map[string]clientLimit{}}
+	policy := runtimePolicy{Clients: map[string]clientLimit{}, IPLimits: ipLimitTargetsFromDraft(draft), HasIPLimits: true}
 	for _, c := range draft.Clients {
 		policy.Clients[c.ID] = clientLimit{Quota: quotaBytes(c.QuotaGB), ExpiresAt: c.ExpiresAt}
 	}

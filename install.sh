@@ -1080,6 +1080,7 @@ export PATH
 umask 077
 RULES='$F_FWRULES'
 NFT_CONFIG='$R/etc/nftables.d/host_hardening.nft'
+IPLIMIT_LOCK='$R/run/o-ui-iplimit.lock'
 EOF
   cat >>"$tmp" <<'EOF'
 usage() { echo "用法：o-ui-firewall allow|delete <1024-65535> tcp|udp；ban|unban <IP> <1024-65535> tcp|udp；flush；redirect add|delete <起始-结束> <端口>；redirect flush / usage: o-ui-firewall allow|delete <1024-65535> tcp|udp; ban|unban <IP> <1024-65535> tcp|udp; flush; redirect add|delete <start-end> <port>; redirect flush" >&2; exit 2; }
@@ -1087,14 +1088,136 @@ valid_port() {
   case $1 in ''|*[!0-9]*|0*) return 1 ;; esac
   [ ${#1} -le 5 ] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
-# IP上限：在独立链o-ui-iplimit里拒绝某个源IP访问某个入站端口（挂在INPUT最前）；
-# 规则只在内存，重启后清空，由面板按记录重建；flush只清空本链，不碰其他防火墙规则。
+# IP上限：优先在独立链o-ui-iplimit（iptables/ip6tables）里拒绝某个源IP访问某个入站端口（挂在INPUT最前）；
+# 纯nftables环境（缺少对应ip(6)tables）回退到内存表inet o_ui_iplimit（priority -100）。
+# 规则只在内存，重启后清空，由面板按记录重建；flush只清空本链/本表，不碰其他防火墙规则。
 CHAIN=o-ui-iplimit
+nft_iplimit() {
+  python3 -I - "$IPLIMIT_LOCK" "$@" <<'PY'
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+lock_path, action = sys.argv[1], sys.argv[2]
+
+def run_nft(*args, data=None):
+    return subprocess.run(["nft", *args], input=data, text=True, capture_output=True, check=True, timeout=3).stdout
+
+def valid_owned_rule(r):
+    if r.get("comment") != "o-ui iplimit":
+        return False
+    exprs = r.get("expr", [])
+    if len(exprs) != 3 or not all(isinstance(x, dict) and len(x) == 1 for x in exprs):
+        return False
+    m_ip, m_port, verdict = exprs[0].get("match"), exprs[1].get("match"), exprs[2]
+    if not isinstance(m_ip, dict) or not isinstance(m_port, dict):
+        return False
+    ip_proto = m_ip.get("left", {}).get("payload", {}).get("protocol")
+    if m_ip.get("op") != "==" or m_ip.get("left", {}).get("payload", {}).get("field") != "saddr" or ip_proto not in ("ip", "ip6") or not isinstance(m_ip.get("right"), str):
+        return False
+    try:
+        addr = ipaddress.ip_address(m_ip["right"])
+    except ValueError:
+        return False
+    if (ip_proto == "ip6") != (addr.version == 6) or m_ip["right"] != addr.compressed:
+        return False
+    l4_proto = m_port.get("left", {}).get("payload", {}).get("protocol")
+    port = m_port.get("right")
+    if m_port.get("op") != "==" or m_port.get("left", {}).get("payload", {}).get("field") != "dport" or l4_proto not in ("tcp", "udp") or type(port) is not int or not (1024 <= port <= 65535):
+        return False
+    return ("reject" in verdict) if l4_proto == "tcp" else ("drop" in verdict)
+
+def inspect_owned_table(entries):
+    has_table = any("table" in e and e["table"].get("family") == "inet" and e["table"].get("name") == "o_ui_iplimit" for e in entries)
+    chains = [e["chain"] for e in entries if "chain" in e and e["chain"].get("family") == "inet" and e["chain"].get("table") == "o_ui_iplimit"]
+    rules = [e["rule"] for e in entries if "rule" in e and e["rule"].get("family") == "inet" and e["rule"].get("table") == "o_ui_iplimit"]
+    foreign_objs = [
+        e for e in entries
+        for k, v in e.items()
+        if k not in ("table", "chain", "rule")
+        and isinstance(v, dict)
+        and (v.get("family"), v.get("table")) == ("inet", "o_ui_iplimit")
+    ]
+    if foreign_objs:
+        raise ValueError("o_ui_iplimit包含非o-ui对象，拒绝修改 / foreign object in o_ui_iplimit")
+    if not has_table and not chains and not rules:
+        return False, []
+    if len(chains) != 1 or chains[0].get("name") != "input" or chains[0].get("type") != "filter" or chains[0].get("hook") != "input" or chains[0].get("prio") != -100 or chains[0].get("policy") != "accept":
+        raise ValueError("o_ui_iplimit链结构不符或由外部创建 / foreign or invalid o_ui_iplimit chain")
+    if any(r.get("chain") != "input" or not valid_owned_rule(r) for r in rules):
+        raise ValueError("o_ui_iplimit包含外部规则，拒绝修改 / foreign rule in o_ui_iplimit")
+    return True, rules
+
+lock_file = Path(lock_path)
+lock_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+if lock_file.is_symlink() or lock_file.parent.is_symlink():
+    raise ValueError("锁路径不能是符号链接 / lock path must not be a symlink")
+lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+with os.fdopen(lock_fd, "a") as lock:
+    info = os.fstat(lock.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & 0o022):
+        raise ValueError("锁文件类型、属主或权限无效 / invalid lock file ownership or permissions")
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise ValueError("防火墙正在更新，请重试 / firewall update in progress; retry")
+            time.sleep(0.05)
+    entries = json.loads(run_nft("-j", "list", "ruleset"))["nftables"]
+    exists, rules = inspect_owned_table(entries)
+    if action == "flush":
+        if exists:
+            run_nft("--file", "-", data="delete table inet o_ui_iplimit\n")
+        sys.exit(0)
+    raw_ip, port_str, proto = sys.argv[3], sys.argv[4], sys.argv[5]
+    addr = ipaddress.ip_address(raw_ip)
+    canonical = addr.compressed
+    addr_proto = "ip6" if addr.version == 6 else "ip"
+    port = int(port_str)
+    saddr_match = {"match": {"op": "==", "left": {"payload": {"protocol": addr_proto, "field": "saddr"}}, "right": canonical}}
+    dport_match = {"match": {"op": "==", "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": port}}
+    verdict_key = "reject" if proto == "tcp" else "drop"
+    matched = [
+        r for r in rules
+        if r.get("expr", [])[:2] == [saddr_match, dport_match] and verdict_key in r.get("expr", [{}])[2]
+    ]
+    if action == "ban":
+        if matched:
+            sys.exit(0)
+        verdict = "reject with tcp reset" if proto == "tcp" else "drop"
+        batch = ""
+        if not exists:
+            batch += "add table inet o_ui_iplimit\nadd chain inet o_ui_iplimit input { type filter hook input priority -100; policy accept; }\n"
+        batch += f'add rule inet o_ui_iplimit input {addr_proto} saddr {canonical} {proto} dport {port} {verdict} comment "o-ui iplimit"\n'
+        run_nft("--file", "-", data=batch)
+    else:
+        if matched:
+            if len(matched) == len(rules):
+                run_nft("--file", "-", data="delete table inet o_ui_iplimit\n")
+            else:
+                batch = "".join(f'delete rule inet o_ui_iplimit input handle {int(r["handle"])}\n' for r in matched)
+                run_nft("--file", "-", data=batch)
+PY
+}
 if [ "${1-}" = flush ]; then
   [ $# -eq 1 ] || usage
   for table in iptables ip6tables; do
-    if command -v "$table" >/dev/null 2>&1; then "$table" -w -F "$CHAIN" 2>/dev/null || true; fi
+    if command -v "$table" >/dev/null 2>&1; then
+      "$table" -w -F "$CHAIN" 2>/dev/null || { ! "$table" -w -C INPUT -j "$CHAIN" 2>/dev/null || { echo "清空$CHAIN失败 / failed to flush $CHAIN"; exit 1; }; }
+    fi
   done
+  if command -v nft >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    nft_iplimit flush 2>/dev/null || { echo "清空o_ui_iplimit失败 / failed to flush o_ui_iplimit"; exit 1; }
+  fi
   echo "已清空IP上限封禁 / IP limit bans cleared"
   exit 0
 fi
@@ -1112,22 +1235,41 @@ if [ "${1-}" = ban ] || [ "${1-}" = unban ]; then
       printf '%s\n' "$ip" | awk -F. 'NF != 4 { exit 1 } { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i > 255) exit 1 }' || usage
       table=iptables ;;
   esac
-  command -v "$table" >/dev/null 2>&1 || { echo "未找到$table，未封禁 / $table not found; nothing changed"; exit 3; }
-  if [ "$proto" = tcp ]; then
-    set -- -s "$ip" -p tcp --dport "$port" -j REJECT --reject-with tcp-reset
-  else
-    set -- -s "$ip" -p udp --dport "$port" -j DROP
+  if command -v "$table" >/dev/null 2>&1; then
+    if [ "$proto" = tcp ]; then
+      set -- -s "$ip" -p tcp --dport "$port" -j REJECT --reject-with tcp-reset
+    else
+      set -- -s "$ip" -p udp --dport "$port" -j DROP
+    fi
+    if [ "$action" = ban ]; then
+      "$table" -w -N "$CHAIN" 2>/dev/null || true
+      "$table" -w -C INPUT -j "$CHAIN" 2>/dev/null || "$table" -w -I INPUT 1 -j "$CHAIN" || { echo "挂接$CHAIN失败 / failed to attach $CHAIN"; exit 1; }
+      "$table" -w -C "$CHAIN" "$@" 2>/dev/null || "$table" -w -A "$CHAIN" "$@" || { echo "封禁$ip失败 / failed to ban $ip"; exit 1; }
+      echo "已封禁 $ip → $port/$proto / banned $ip on $port/$proto"
+    else
+      while "$table" -w -D "$CHAIN" "$@" 2>/dev/null; do :; done
+      ! "$table" -w -C "$CHAIN" "$@" 2>/dev/null || { echo "解封$ip失败 / failed to unban $ip"; exit 1; }
+      if command -v nft >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        nft_iplimit unban "$ip" "$port" "$proto" 2>/dev/null || { echo "解封$ip失败（nft） / failed to unban $ip via nft"; exit 1; }
+      fi
+      echo "已解封 $ip → $port/$proto / unbanned $ip on $port/$proto"
+    fi
+    exit 0
   fi
-  if [ "$action" = ban ]; then
-    "$table" -w -N "$CHAIN" 2>/dev/null || true
-    "$table" -w -C INPUT -j "$CHAIN" 2>/dev/null || "$table" -w -I INPUT 1 -j "$CHAIN" || { echo "挂接$CHAIN失败 / failed to attach $CHAIN"; exit 1; }
-    "$table" -w -C "$CHAIN" "$@" 2>/dev/null || "$table" -w -A "$CHAIN" "$@" || { echo "封禁$ip失败 / failed to ban $ip"; exit 1; }
-    echo "已封禁 $ip → $port/$proto / banned $ip on $port/$proto"
-  else
-    while "$table" -w -D "$CHAIN" "$@" 2>/dev/null; do :; done
-    echo "已解封 $ip → $port/$proto / unbanned $ip on $port/$proto"
+  if command -v nft >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    if ! nft_iplimit "$action" "$ip" "$port" "$proto" 2>/dev/null; then
+      echo "${action} $ip失败（nft） / failed to $action $ip via nft"
+      exit 1
+    fi
+    if [ "$action" = ban ]; then
+      echo "已封禁 $ip → $port/$proto（nft） / banned $ip on $port/$proto (nft)"
+    else
+      echo "已解封 $ip → $port/$proto（nft） / unbanned $ip on $port/$proto (nft)"
+    fi
+    exit 0
   fi
-  exit 0
+  echo "未找到$table（且未检测到可用nft），未封禁 / neither $table nor nft found; nothing changed"
+  exit 3
 fi
 # HY2端口跳跃：在nat表独立链o-ui-hop里把一段UDP端口转发到监听端口（挂在PREROUTING）；
 # 规则只在内存，重启后清空，由面板按入站记录重建；flush只清空本链。
@@ -1193,6 +1335,7 @@ if command -v nft >/dev/null 2>&1; then
   nft_status=0
   python3 -I - "$action" "$port" "$proto" "$RULES" "$NFT_CONFIG" "$backend" <<'PY' || nft_status=$?
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -1287,10 +1430,38 @@ def main():
             return isinstance(match, dict) and match.get("op") == "==" and isinstance(match.get("right"), str) and match["right"].startswith("@") \
                 and match.get("left", {}).get("payload", {}).get("field") == "saddr"
         return all(any(source_set(x) for x in r.get("expr", [])) for r in rules if identity(r) == identity(c))
+    # 助手自身在纯nftables环境下创建的内存封禁表inet o_ui_iplimit：核实链属性与所有权注释，逐条确认“单主机源IP + 目的端口 → drop/reject”。
+    def oui_iplimit(c):
+        if identity(c) != ("inet", "o_ui_iplimit", "input") or c.get("type") != "filter" or c.get("hook") != "input" or c.get("prio") != -100 or c.get("policy") != "accept":
+            return False
+        def valid_ban(r):
+            if r.get("comment") != "o-ui iplimit":
+                return False
+            exprs = r.get("expr", [])
+            if len(exprs) != 3 or not all(isinstance(x, dict) and len(x) == 1 for x in exprs):
+                return False
+            m_ip, m_port, verdict = exprs[0].get("match"), exprs[1].get("match"), exprs[2]
+            if not isinstance(m_ip, dict) or not isinstance(m_port, dict):
+                return False
+            ip_proto = m_ip.get("left", {}).get("payload", {}).get("protocol")
+            if m_ip.get("op") != "==" or m_ip.get("left", {}).get("payload", {}).get("field") != "saddr" or ip_proto not in ("ip", "ip6") or not isinstance(m_ip.get("right"), str):
+                return False
+            try:
+                addr = ipaddress.ip_address(m_ip["right"])
+            except ValueError:
+                return False
+            if (ip_proto == "ip6") != (addr.version == 6) or m_ip["right"] != addr.compressed:
+                return False
+            l4_proto = m_port.get("left", {}).get("payload", {}).get("protocol")
+            p = m_port.get("right")
+            if m_port.get("op") != "==" or m_port.get("left", {}).get("payload", {}).get("field") != "dport" or l4_proto not in ("tcp", "udp") or type(p) is not int or not (1024 <= p <= 65535):
+                return False
+            return ("reject" in verdict) if l4_proto == "tcp" else ("drop" in verdict)
+        return all(valid_ban(r) for r in rules if identity(r) == identity(c))
     chain = next((c for c in chains if identity(c) == target), None)
     for c in chains:
         managed = (backend == "ufw" and identity(c) in (("ip", "filter", "INPUT"), ("ip6", "filter", "INPUT"))) or (backend == "firewalld" and c.get("table") == "firewalld")
-        if identity(c) == target or managed or banlist(c):
+        if identity(c) == target or managed or banlist(c) or oui_iplimit(c):
             continue
         def blocks(expr):
             if identity(c) in (("ip", "filter", "INPUT"), ("ip6", "filter", "INPUT")) and expr == {"jump": {"target": "o-ui-iplimit"}}:
@@ -1472,7 +1643,9 @@ deploy_firewall_access() {
 # 卸载时清空IP上限封禁与端口跳跃转发并删除助手与sudoers；purge时按记录撤销o-ui加过的入站规则
 remove_firewall_access() {
   local backend rule
-  [ ! -x "$F_HELPER" ] || "$F_HELPER" flush >/dev/null 2>&1 || true
+  if [ -x "$F_HELPER" ] && ! "$F_HELPER" flush >/dev/null 2>&1; then
+    warn "清空IP上限封禁失败，请手动核对防火墙规则（o-ui-iplimit / inet o_ui_iplimit）" "failed to clear IP limit bans; inspect firewall rules manually (o-ui-iplimit / inet o_ui_iplimit)"
+  fi
   [ ! -x "$F_HELPER" ] || "$F_HELPER" redirect flush >/dev/null 2>&1 || true
   if [ -n "${1-}" ] && [ -x "$F_HELPER" ] && [ -f "$F_FWRULES" ]; then
     while read -r backend rule; do

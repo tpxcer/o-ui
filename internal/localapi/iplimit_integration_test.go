@@ -24,7 +24,7 @@ import (
 
 // 用官方核心验证在线IP统计与IP上限判定：两个客户端进程分别绑定本机两个非回环地址
 // （PANEL_IPLIMIT_QA_SOURCES="地址1,地址2"，Xray不统计127.0.0.1与::1）连到面板生成的入站，
-// 读取真实statsonlineiplist输出，上限1时应对后来的IP发起封禁。本机没有iptables，封禁调用由测试记录。
+// 读取真实statsonlineiplist输出，上限1时应保留后来的最新IP并对最早连接的IP发起封禁。本机没有iptables，封禁调用由测试记录。
 func TestOfficialOnlineIPLimit(t *testing.T) {
 	root, sources := os.Getenv("PANEL_RUNTIME_QA_CORE"), strings.Split(os.Getenv("PANEL_IPLIMIT_QA_SOURCES"), ",")
 	if root == "" || len(sources) != 2 || net.ParseIP(sources[0]) == nil || net.ParseIP(sources[1]) == nil {
@@ -120,6 +120,17 @@ func TestOfficialOnlineIPLimit(t *testing.T) {
 				tlsSettings["disableSystemRoot"] = true
 				tlsSettings["certificates"] = []any{map[string]string{"certificateFile": cert, "usage": "verify"}}
 			}
+			// 在首次tick前接管防火墙调用，防止装有真实助手的测试机修改宿主机防火墙。
+			var mu sync.Mutex
+			calls := []string{}
+			previous := runIPBan
+			defer func() { runIPBan = previous }()
+			runIPBan = func(_ context.Context, args ...string) (string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, strings.Join(args, " "))
+				return "ok", nil
+			}
 			// 两个客户端各自绑定一个源地址，保持空闲长连接，使Xray把两个IP都算作在线。
 			clients := []*http.Client{}
 			for _, source := range sources {
@@ -169,30 +180,19 @@ func TestOfficialOnlineIPLimit(t *testing.T) {
 			if len(got) != 2 || !got[sources[0]] || !got[sources[1]] {
 				t.Fatal("official online IP list", online)
 			}
-			var mu sync.Mutex
-			calls := []string{}
-			previous := runIPBan
-			defer func() { runIPBan = previous }()
-			runIPBan = func(_ context.Context, args ...string) (string, error) {
-				mu.Lock()
-				defer mu.Unlock()
-				calls = append(calls, strings.Join(args, " "))
-				return "ok", nil
-			}
-			rt.ipLimitTick(context.Background(), time.Now())
 			protocol := map[string]string{"reality": "tcp", "hy2": "udp"}[preset]
-			want := fmt.Sprintf("ban %s %d %s", sources[1], port, protocol)
+			want := fmt.Sprintf("ban %s %d %s", sources[0], port, protocol)
 			mu.Lock()
 			defer mu.Unlock()
 			found := false
 			for _, call := range calls {
 				found = found || call == want
-				if strings.HasPrefix(call, "ban "+sources[0]) {
-					t.Fatal("the first IP must be kept", calls)
+				if strings.HasPrefix(call, "ban "+sources[1]) {
+					t.Fatal("the newest IP must be kept", calls)
 				}
 			}
 			if !found {
-				t.Fatal("the later IP should be banned on the inbound port", calls)
+				t.Fatal("the earliest connected IP should be banned on the inbound port", calls)
 			}
 			_ = clients
 		})

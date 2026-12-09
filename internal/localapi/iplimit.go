@@ -1,6 +1,7 @@
 package localapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,17 +22,16 @@ import (
 	"time"
 )
 
-// IP上限（参照OUI，用户2026-10-21选定：防火墙封禁、封10分钟、按同时在线IP计）：每10秒读取Xray的在线IP
-// （policy statsUserOnline，按连接计数，连接全断即下线），同一客户端同时在线的源IP超过上限时保留先连上的，
-// 新来的IP经root防火墙助手在该入站端口封禁10分钟，到期自动解封。不读访问日志，不踢掉整个客户端。
+// IP上限：每10秒读取Xray的在线IP（policy statsUserOnline，按连接计数，连接全断即下线），
+// 同一客户端同时在线的源IP超过上限时保留最新连接的IP，将最早连接的IP经root防火墙助手在该入站端口封禁10分钟；
+// 当保留的新IP离线（未封禁在线IP数低于上限）或10分钟到期时自动解封。不读访问日志，不踢掉整个客户端。
 const (
 	ipLimitDocument  = "iplimit"
 	ipLimitInterval  = 10 * time.Second
 	ipBanDuration    = 10 * time.Minute
-	ipStaleAfter     = 2 * time.Minute // 换网判定：旧IP这么久没有新连接、新IP在活动，就让新IP接替
-	ipForgetAfter    = 5 * time.Minute // 离线超过此时长才忘记首次出现时间，短暂断开不丢先到的位置
 	ipNotifyCooldown = 30 * time.Minute
 	ipReassertEvery  = time.Minute // 定期重申封禁，防止防火墙重载冲掉规则
+	maxRFC3339Unix   = 253402300799
 )
 
 type onlineIP struct {
@@ -57,7 +57,8 @@ type ipLimitRecord struct {
 type trackedIP struct{ first, lastOnline time.Time }
 
 type ipLimiter struct {
-	mu         sync.Mutex
+	opMu       sync.Mutex   // 串行化采样封禁与手动封禁/解封，不阻塞只读状态查询
+	mu         sync.RWMutex // 仅保护内存快照 online 与 issue，严禁跨外部命令或数据库I/O持有
 	tracked    map[string]map[string]trackedIP
 	online     map[string][]onlineIP
 	notified   map[string]time.Time
@@ -68,6 +69,22 @@ type ipLimiter struct {
 
 func newIPLimiter() *ipLimiter {
 	return &ipLimiter{tracked: map[string]map[string]trackedIP{}, online: map[string][]onlineIP{}, notified: map[string]time.Time{}}
+}
+
+func (l *ipLimiter) setIssue(issue string) {
+	l.mu.Lock()
+	l.issue = issue
+	l.mu.Unlock()
+}
+
+func (l *ipLimiter) snapshot() (map[string][]onlineIP, string) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	copied := make(map[string][]onlineIP, len(l.online))
+	for id, ips := range l.online {
+		copied[id] = append([]onlineIP(nil), ips...)
+	}
+	return copied, l.issue
 }
 
 // 调用root防火墙助手的ban/unban/flush；测试中替换。
@@ -115,59 +132,92 @@ func queryOnlineIPs(ctx context.Context, c engine.Candidate) (map[string][]onlin
 	if err := command.Run(); err != nil {
 		return nil, i18n.New("无法读取Xray在线IP", "Cannot read online IPs from Xray")
 	}
-	return parseOnlineIPs(output.Bytes()), nil
+	return parseOnlineIPs(output.Bytes())
 }
 
-// parseOnlineIPs解析statsonlineiplist -all的JSON；IPv6去掉方括号，非IP的条目丢弃。
-func parseOnlineIPs(data []byte) map[string][]onlineIP {
-	var response struct {
-		Users []struct {
-			Email string `json:"email"`
-			IPs   []struct {
-				IP        string          `json:"ip"`
-				LastSeen  json.RawMessage `json:"lastSeen"`
-				LastSeen2 json.RawMessage `json:"last_seen"`
-			} `json:"ips"`
-		} `json:"users"`
+func parseLastSeenTimestamp(raws ...json.RawMessage) time.Time {
+	for _, raw := range raws {
+		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(raw)), `"`))
+		if s == "" || s == "null" {
+			continue
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || v <= 0 {
+			continue
+		}
+		if v >= 1_000_000_000_000 && v <= maxRFC3339Unix*1000 {
+			v /= 1000
+		}
+		if v > 0 && v <= maxRFC3339Unix {
+			return time.Unix(v, 0)
+		}
+	}
+	return time.Time{}
+}
+
+// parseOnlineIPs解析statsonlineiplist -all的JSON；IPv6去掉方括号，非IP条目丢弃，空值/异常对象/损坏JSON返回错误以免误判离线。
+func parseOnlineIPs(data []byte) (map[string][]onlineIP, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, i18n.New("无法解析Xray在线IP", "Cannot parse online IPs from Xray")
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &top) != nil || top == nil {
+		return nil, i18n.New("无法解析Xray在线IP", "Cannot parse online IPs from Xray")
+	}
+	if _, hasErr := top["error"]; hasErr {
+		return nil, i18n.New("无法解析Xray在线IP", "Cannot parse online IPs from Xray")
 	}
 	result := map[string][]onlineIP{}
-	if json.Unmarshal(data, &response) != nil {
-		return result
+	if len(top) == 0 {
+		return result, nil
 	}
-	for _, user := range response.Users {
+	rawUsers, hasUsers := top["users"]
+	if !hasUsers {
+		return nil, i18n.New("无法解析Xray在线IP", "Cannot parse online IPs from Xray")
+	}
+	var users []struct {
+		Email string `json:"email"`
+		IPs   []struct {
+			IP        string          `json:"ip"`
+			LastSeen  json.RawMessage `json:"lastSeen"`
+			LastSeen2 json.RawMessage `json:"last_seen"`
+		} `json:"ips"`
+	}
+	if trimmedUsers := bytes.TrimSpace(rawUsers); len(trimmedUsers) > 0 && string(trimmedUsers) != "null" {
+		if json.Unmarshal(trimmedUsers, &users) != nil {
+			return nil, i18n.New("无法解析Xray在线IP", "Cannot parse online IPs from Xray")
+		}
+	}
+	for _, user := range users {
 		for _, entry := range user.IPs {
 			ip := strings.TrimSuffix(strings.TrimPrefix(entry.IP, "["), "]")
 			if net.ParseIP(ip) == nil || user.Email == "" {
 				continue
 			}
-			raw := entry.LastSeen
-			if len(raw) == 0 {
-				raw = entry.LastSeen2
-			}
-			seconds, _ := strconv.ParseInt(strings.Trim(string(raw), `"`), 10, 64)
-			result[user.Email] = append(result[user.Email], onlineIP{IP: net.ParseIP(ip).String(), LastSeen: time.Unix(seconds, 0)})
+			lastSeen := parseLastSeenTimestamp(entry.LastSeen, entry.LastSeen2)
+			result[user.Email] = append(result[user.Email], onlineIP{IP: net.ParseIP(ip).String(), LastSeen: lastSeen})
 		}
 	}
-	return result
+	return result, nil
 }
 
-// decideIPLimit：skip中的IP（已封禁或手动放行）不参与；其余在线IP按“仍活跃优先、首次出现早优先”排序，
-// 前limit个保留，其余封禁。仍活跃指ipStaleAfter内有新连接，用于手机换网时旧连接挂着不放的情况。
-func decideIPLimit(limit int, online []onlineIP, first map[string]time.Time, skip map[string]bool, now time.Time) (keep, ban []string) {
+// decideIPLimit：skip中的IP（已完整封禁）不参与；其余在线IP按“最新连接优先”排序
+// （首次出现时间晚优先，同一采样周期按最近连接时间晚优先），保留最新limit个，封禁最早连接的其余IP。
+func decideIPLimit(limit int, online []onlineIP, first map[string]time.Time, skip map[string]bool) (keep, ban []string) {
 	candidates := []onlineIP{}
 	for _, item := range online {
 		if !skip[item.IP] {
 			candidates = append(candidates, item)
 		}
 	}
-	active := func(item onlineIP) bool { return now.Sub(item.LastSeen) < ipStaleAfter }
 	sort.SliceStable(candidates, func(i, j int) bool {
 		a, b := candidates[i], candidates[j]
-		if active(a) != active(b) {
-			return active(a)
-		}
 		if !first[a.IP].Equal(first[b.IP]) {
-			return first[a.IP].Before(first[b.IP])
+			return first[a.IP].After(first[b.IP])
+		}
+		if !a.LastSeen.Equal(b.LastSeen) {
+			return a.LastSeen.After(b.LastSeen)
 		}
 		return a.IP < b.IP
 	})
@@ -194,34 +244,38 @@ func readIPLimit(ctx context.Context, s *store.Store) (ipLimitRecord, int64, err
 }
 
 type ipEndpoint struct {
-	port     int
-	protocol string
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
 }
 
 type ipLimitTarget struct {
-	endpoints []ipEndpoint
-	name      string
-	limit     int
+	Endpoints []ipEndpoint `json:"endpoints"`
+	Name      string       `json:"name"`
+	Limit     int          `json:"limit"`
 }
 
 func (target ipLimitTarget) matches(ban ipBan) bool {
-	for _, endpoint := range target.endpoints {
-		if endpoint.port == ban.Port && endpoint.protocol == ban.Protocol {
+	for _, endpoint := range target.Endpoints {
+		if endpoint.Port == ban.Port && endpoint.Protocol == ban.Protocol {
 			return true
 		}
 	}
 	return false
 }
 
-func uniqueOnlineIPs(ips []onlineIP) []onlineIP {
+func uniqueOnlineIPs(ips []onlineIP, now time.Time) []onlineIP {
 	result := []onlineIP{}
 	positions := map[string]int{}
+	maxAllowed := now.Add(time.Minute)
 	for _, item := range ips {
 		ip := net.ParseIP(item.IP)
 		if ip == nil {
 			continue
 		}
 		item.IP = ip.String()
+		if !item.LastSeen.IsZero() && (item.LastSeen.Year() > 9999 || item.LastSeen.After(maxAllowed)) {
+			item.LastSeen = time.Time{}
+		}
 		if i, ok := positions[item.IP]; ok {
 			if item.LastSeen.After(result[i].LastSeen) {
 				result[i] = item
@@ -234,13 +288,8 @@ func uniqueOnlineIPs(ips []onlineIP) []onlineIP {
 	return result
 }
 
-// 手动封禁也适用于没有设置IP上限的客户端；自动限制在判定时检查limit。
-func ipLimitTargets(data json.RawMessage) map[string]ipLimitTarget {
+func ipLimitTargetsFromDraft(draft workspaceDraft) map[string]ipLimitTarget {
 	targets := map[string]ipLimitTarget{}
-	var draft workspaceDraft
-	if json.Unmarshal(data, &draft) != nil {
-		return targets
-	}
 	inbounds := map[string]inboundDraft{}
 	for _, in := range draft.Inbounds {
 		inbounds[in.ID] = in
@@ -249,7 +298,7 @@ func ipLimitTargets(data json.RawMessage) map[string]ipLimitTarget {
 		if !client.Enabled {
 			continue
 		}
-		target := ipLimitTarget{name: client.Name, limit: client.IPLimit}
+		target := ipLimitTarget{Name: client.Name, Limit: client.IPLimit}
 		for _, id := range client.inboundIDs() {
 			in, ok := inbounds[id]
 			if !ok || !in.Enabled {
@@ -259,13 +308,69 @@ func ipLimitTargets(data json.RawMessage) map[string]ipLimitTarget {
 			if in.Preset == "hy2" {
 				protocol = "udp"
 			}
-			target.endpoints = append(target.endpoints, ipEndpoint{port: in.Port, protocol: protocol})
+			target.Endpoints = append(target.Endpoints, ipEndpoint{Port: in.Port, Protocol: protocol})
 		}
-		if len(target.endpoints) > 0 {
+		if len(target.Endpoints) > 0 {
 			targets[client.ID] = target
 		}
 	}
 	return targets
+}
+
+// 手动封禁也适用于没有设置IP上限的客户端；自动限制在判定时检查Limit。
+func ipLimitTargets(data json.RawMessage) map[string]ipLimitTarget {
+	var draft workspaceDraft
+	if json.Unmarshal(data, &draft) != nil {
+		return map[string]ipLimitTarget{}
+	}
+	return ipLimitTargetsFromDraft(draft)
+}
+
+type engineGen struct {
+	running   bool
+	file      string
+	wsRev     int64
+	startedAt time.Time
+}
+
+func (rt *Runtime) currentEngineGen() engineGen {
+	cand, running := rt.engine.Current()
+	if !running {
+		return engineGen{}
+	}
+	var started time.Time
+	if status := rt.engine.Status(); status.StartedAt != nil {
+		started = *status.StartedAt
+	}
+	return engineGen{running: true, file: cand.File, wsRev: cand.WorkspaceRevision, startedAt: started}
+}
+
+func (a engineGen) same(b engineGen) bool {
+	return a.running == b.running && a.file == b.file && a.wsRev == b.wsRev && a.startedAt.Equal(b.startedAt)
+}
+
+// activeIPLimitTargets优先使用运行中Xray核心对应的已应用策略快照，避免应用失败保留旧核心时混用草稿端口与旧核心在线IP。
+func (rt *Runtime) activeIPLimitTargets(workspace store.Document) (map[string]ipLimitTarget, engineGen, bool) {
+	cand, running := rt.engine.Current()
+	gen := rt.currentEngineGen()
+	if !running {
+		return ipLimitTargets(workspace.Data), gen, true
+	}
+	if cand.WorkspaceRevision == workspace.Revision {
+		return ipLimitTargets(workspace.Data), gen, true
+	}
+	if cand.PolicyFile != "" {
+		if data, err := os.ReadFile(cand.PolicyFile); err == nil {
+			var policy runtimePolicy
+			if json.Unmarshal(data, &policy) == nil && policy.HasIPLimits {
+				if policy.IPLimits == nil {
+					policy.IPLimits = map[string]ipLimitTarget{}
+				}
+				return policy.IPLimits, gen, true
+			}
+		}
+	}
+	return nil, gen, false
 }
 
 func (ban ipBan) active(now time.Time) bool {
@@ -274,6 +379,77 @@ func (ban ipBan) active(now time.Time) bool {
 
 func sameIPBanRule(a, b ipBan) bool {
 	return a.IP == b.IP && a.Port == b.Port && a.Protocol == b.Protocol
+}
+
+func sameClientIPBan(a, b ipBan) bool {
+	return a.ClientID == b.ClientID && sameIPBanRule(a, b)
+}
+
+func preferIPBan(a, b ipBan, now time.Time) ipBan {
+	if a.active(now) != b.active(now) {
+		if b.active(now) {
+			return b
+		}
+		return a
+	}
+	if a.Manual != b.Manual {
+		if b.Manual {
+			return b
+		}
+		return a
+	}
+	if a.Permanent != b.Permanent {
+		if b.Permanent {
+			return b
+		}
+		return a
+	}
+	if b.Until.After(a.Until) {
+		return b
+	}
+	return a
+}
+
+func dedupeIPBans(bans []ipBan, now time.Time) ([]ipBan, bool) {
+	if len(bans) <= 1 {
+		return append([]ipBan(nil), bans...), false
+	}
+	result := make([]ipBan, 0, len(bans))
+	deduped := false
+	for _, item := range bans {
+		merged := false
+		for i, existing := range result {
+			if sameClientIPBan(existing, item) {
+				result[i] = preferIPBan(existing, item, now)
+				merged = true
+				deduped = true
+				break
+			}
+		}
+		if !merged {
+			result = append(result, item)
+		}
+	}
+	return result, deduped
+}
+
+func ipCoveredOnTarget(ip string, target ipLimitTarget, bans []ipBan, now time.Time) bool {
+	if len(target.Endpoints) == 0 {
+		return false
+	}
+	for _, endpoint := range target.Endpoints {
+		covered := false
+		for _, ban := range bans {
+			if ban.active(now) && ban.IP == ip && ban.Port == endpoint.Port && ban.Protocol == endpoint.Protocol {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
 }
 
 func (rt *Runtime) ipBan(ctx context.Context, action string, ban ipBan) error {
@@ -287,14 +463,14 @@ func (rt *Runtime) ipBan(ctx context.Context, action string, ban ipBan) error {
 	return nil
 }
 
-// ipLimitTick执行一次：同步/到期解封、采样在线IP、判定并封禁超出的IP，最后保存记录。
+// ipLimitTick执行一次：同步/到期解封、采样在线IP、新IP离线提前解封、判定并封禁最早连接的超限IP，最后保存记录。
 func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	l := rt.iplimit
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
 	record, revision, err := readIPLimit(ctx, rt.state)
 	if err != nil {
-		l.issue = err.Error()
+		l.setIssue(err.Error())
 		return
 	}
 	issue := ""
@@ -303,36 +479,65 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 			issue = err.Error()
 		}
 	}
-	changed := false
 	workspace, err := rt.state.ReadDocument(ctx, "workspace")
 	if err != nil {
-		l.issue = i18n.T("无法读取客户端记录", "Cannot read client records")
+		l.setIssue(i18n.T("无法读取客户端记录", "Cannot read client records"))
 		return
 	}
-	targets := ipLimitTargets(workspace.Data)
+	targets, beforeGen, targetsOK := rt.activeIPLimitTargets(workspace)
+	skipDecisions := false
+	if !targetsOK {
+		// 草稿未应用且旧策略快照无IP上限信息：只清理自然到期记录并展示在线IP，不按未应用草稿撤销未到期封禁，也暂停新封禁/提前解封。
+		skipDecisions = true
+		note(i18n.New("入站或客户端草稿尚未应用到当前核心，应用后再同步IP上限", "Inbound or client changes are not applied to the running core yet; apply before syncing IP limits"))
+	}
 	valid := func(ban ipBan) bool {
+		if !targetsOK {
+			return ban.active(now)
+		}
 		target, ok := targets[ban.ClientID]
-		return ok && target.matches(ban) && (ban.Manual || target.limit > 0) && ban.active(now)
+		return ok && target.matches(ban) && (ban.Manual || target.Limit > 0) && ban.active(now)
+	}
+	originalBans := append([]ipBan(nil), record.Bans...)
+	dedupedBans, changed := dedupeIPBans(record.Bans, now)
+	if len(record.Exempt) > 0 {
+		changed = true
+	}
+	touchedRules := []ipBan{}
+	recordTouched := func(ban ipBan) {
+		for _, item := range touchedRules {
+			if sameIPBanRule(item, ban) {
+				return
+			}
+		}
+		touchedRules = append(touchedRules, ban)
 	}
 	// 启动重建与定期重申只处理仍有效的记录，失败留待下次重试。
+	wasSynced := l.synced
 	reassert := !l.synced || now.Sub(l.reasserted) >= ipReassertEvery
 	if !l.synced {
 		_, err := runIPBan(ctx, "flush")
 		note(err)
 		l.synced = err == nil
 	}
-	bans := record.Bans[:0:0]
-	for _, ban := range record.Bans {
+	expiredAutoStart := map[string]map[string]time.Time{}
+	bans := make([]ipBan, 0, len(dedupedBans))
+	for _, ban := range dedupedBans {
 		if valid(ban) {
 			if reassert {
-				note(rt.ipBan(ctx, "ban", ban))
+				if err := rt.ipBan(ctx, "ban", ban); err != nil {
+					note(err)
+					if ctx.Err() != nil {
+						l.synced = false
+					}
+				}
 			}
 			bans = append(bans, ban)
 			continue
 		}
 		// 共享入站的另一条有效记录仍需要同一条规则，不能提前撤销。
 		shared := false
-		for _, other := range record.Bans {
+		for _, other := range dedupedBans {
 			if valid(other) && sameIPBanRule(ban, other) {
 				shared = true
 				break
@@ -341,8 +546,21 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 		if !shared {
 			if err := rt.ipBan(ctx, "unban", ban); err != nil {
 				note(err)
+				if ctx.Err() != nil {
+					l.synced = false
+				}
 				bans = append(bans, ban) // 保留到期记录，让界面显示待解封并重试。
 				continue
+			}
+			recordTouched(ban)
+		}
+		if !ban.Manual && !ban.active(now) {
+			if expiredAutoStart[ban.ClientID] == nil {
+				expiredAutoStart[ban.ClientID] = map[string]time.Time{}
+			}
+			started := ban.Until.Add(-ipBanDuration)
+			if prev, exists := expiredAutoStart[ban.ClientID][ban.IP]; !exists || started.After(prev) {
+				expiredAutoStart[ban.ClientID][ban.IP] = started
 			}
 		}
 		changed = true
@@ -350,27 +568,159 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	if reassert && issue == "" {
 		l.reasserted = now
 	}
-	// 旧版手动解封写入30分钟豁免；升级后恢复正常上限规则并清理旧记录。
-	if len(record.Exempt) > 0 {
-		changed = true
+	type notifyEvent struct {
+		clientID    string
+		target      ipLimitTarget
+		keep, added []string
 	}
-	l.online = map[string][]onlineIP{}
+	events := []notifyEvent{}
+	nextOnline := map[string][]onlineIP{}
+	keepPrevOnline := false
 	online, err := sampleOnlineIPs(ctx, rt)
 	note(err)
+	if !beforeGen.same(rt.currentEngineGen()) {
+		// 采样期间核心发生了切换、同文件重启或启停，丢弃跨代次采样，留待下一周期按新代次判定。
+		online = nil
+		keepPrevOnline = true
+	}
 	if online != nil {
 		for clientID := range l.tracked {
 			if _, ok := online["client-"+clientID]; !ok {
 				online["client-"+clientID] = nil
 			}
 		}
-		for email, ips := range online {
-			ips = uniqueOnlineIPs(ips)
+		for _, ban := range bans {
+			if !ban.Manual && ban.active(now) {
+				if _, ok := online["client-"+ban.ClientID]; !ok {
+					online["client-"+ban.ClientID] = nil
+				}
+			}
+		}
+		emails := make([]string, 0, len(online))
+		for email := range online {
+			emails = append(emails, email)
+		}
+		sort.Strings(emails)
+		for _, email := range emails {
+			ips := uniqueOnlineIPs(online[email], now)
 			clientID, ok := strings.CutPrefix(email, "client-")
 			if !ok {
 				continue
 			}
 			if len(ips) > 0 {
-				l.online[clientID] = ips
+				nextOnline[clientID] = ips
+			}
+			if skipDecisions || !beforeGen.same(rt.currentEngineGen()) {
+				continue
+			}
+			target, limited := targets[clientID]
+			onlineSet := make(map[string]bool, len(ips))
+			for _, item := range ips {
+				onlineSet[item.IP] = true
+			}
+			// 当保留的新IP离线、当前未封禁在线IP数低于上限时，自动提前解除本客户端的10分钟超限封禁（不影响手动封禁）。
+			if limited && target.Limit > 0 {
+				unbannedOnline := 0
+				for _, item := range ips {
+					if !ipCoveredOnTarget(item.IP, target, bans, now) {
+						unbannedOnline++
+					}
+				}
+				free := target.Limit - unbannedOnline
+				if free > 0 {
+					type autoBannedIP struct {
+						ip          string
+						until       time.Time
+						stillOnline bool
+					}
+					byIP := map[string]*autoBannedIP{}
+					for _, ban := range bans {
+						if ban.ClientID == clientID && !ban.Manual && ban.active(now) {
+							entry := byIP[ban.IP]
+							if entry == nil {
+								entry = &autoBannedIP{ip: ban.IP, until: ban.Until, stillOnline: onlineSet[ban.IP]}
+								byIP[ban.IP] = entry
+							} else if ban.Until.After(entry.until) {
+								entry.until = ban.Until
+							}
+						}
+					}
+					if len(byIP) > 0 {
+						candidates := make([]autoBannedIP, 0, len(byIP))
+						for _, entry := range byIP {
+							candidates = append(candidates, *entry)
+						}
+						sort.Slice(candidates, func(i, j int) bool {
+							if !candidates[i].until.Equal(candidates[j].until) {
+								return candidates[i].until.After(candidates[j].until)
+							}
+							return candidates[i].ip < candidates[j].ip
+						})
+						release := map[string]bool{}
+						for _, cand := range candidates {
+							if cand.stillOnline {
+								if free <= 0 {
+									continue
+								}
+								release[cand.ip] = true
+								free--
+							} else if unbannedOnline == 0 {
+								release[cand.ip] = true
+							} else if free > 0 {
+								release[cand.ip] = true
+								free--
+							}
+						}
+						if len(release) > 0 {
+							keptBans := make([]ipBan, 0, len(bans))
+							for idx, ban := range bans {
+								if ban.ClientID != clientID || ban.Manual || !release[ban.IP] {
+									keptBans = append(keptBans, ban)
+									continue
+								}
+								shared := false
+								for otherIdx, other := range bans {
+									if otherIdx == idx || (other.ClientID == clientID && !other.Manual && release[other.IP]) {
+										continue
+									}
+									if other.active(now) && sameIPBanRule(ban, other) {
+										shared = true
+										break
+									}
+								}
+								if !shared {
+									if err := rt.ipBan(ctx, "unban", ban); err != nil {
+										note(err)
+										if ctx.Err() != nil {
+											l.synced = false
+										}
+										keptBans = append(keptBans, ban)
+										continue
+									}
+									recordTouched(ban)
+								}
+								changed = true
+							}
+							bans = keptBans
+						}
+					}
+				}
+			}
+			skip := map[string]bool{}
+			if limited {
+				for _, ban := range bans {
+					if ban.active(now) && ipCoveredOnTarget(ban.IP, target, bans, now) {
+						skip[ban.IP] = true
+					}
+				}
+				// 本轮刚到期解封的旧IP若仅剩封禁前的半开残留连接（无封禁后新连接时间），不在当轮立即重封。
+				if expiredMap := expiredAutoStart[clientID]; len(expiredMap) > 0 {
+					for _, item := range ips {
+						if started, wasExpired := expiredMap[item.IP]; wasExpired && (item.LastSeen.IsZero() || !item.LastSeen.After(started)) {
+							skip[item.IP] = true
+						}
+					}
+				}
 			}
 			tracked := l.tracked[clientID]
 			if tracked == nil {
@@ -385,64 +735,63 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 				entry.lastOnline = now
 				tracked[item.IP] = entry
 			}
-			for ip, entry := range tracked {
-				if now.Sub(entry.lastOnline) > ipForgetAfter {
+			// 确认离线后立即重置连接代次，避免旧IP断开又重连时仍沿用上次会话的旧连接时间被误当最早IP封禁。
+			for ip := range tracked {
+				if !onlineSet[ip] {
 					delete(tracked, ip)
 				}
 			}
 			if len(tracked) == 0 {
 				delete(l.tracked, clientID)
 			}
-			target, limited := targets[clientID]
-			if !limited || target.limit <= 0 || len(ips) <= target.limit {
+			if !limited || target.Limit <= 0 || len(ips) <= target.Limit {
 				continue
 			}
-			skip, first := map[string]bool{}, map[string]time.Time{}
-			for _, ban := range bans {
-				if !ban.active(now) {
-					continue
-				}
-				all := true
-				for _, endpoint := range target.endpoints {
-					covered := false
-					for _, other := range bans {
-						if other.active(now) && other.IP == ban.IP && other.Port == endpoint.port && other.Protocol == endpoint.protocol {
-							covered = true
-							break
-						}
-					}
-					if !covered {
-						all = false
-						break
-					}
-				}
-				if all {
-					skip[ban.IP] = true
-				}
-			}
+			first := make(map[string]time.Time, len(tracked))
 			for ip, entry := range tracked {
 				first[ip] = entry.first
 			}
-			keep, excess := decideIPLimit(target.limit, ips, first, skip, now)
+			keep, excess := decideIPLimit(target.Limit, ips, first, skip)
+			if len(excess) == 0 {
+				continue
+			}
 			added := []string{}
 			for _, ip := range excess {
 				pending := []ipBan{}
+				appliedEndpoints := []ipBan{}
 				failed := false
-				for _, endpoint := range target.endpoints {
-					ban := ipBan{ClientID: clientID, IP: ip, Port: endpoint.port, Protocol: endpoint.protocol, Until: now.Add(ipBanDuration)}
+				for _, endpoint := range target.Endpoints {
+					already := false
+					for _, existing := range bans {
+						if existing.ClientID == clientID && existing.IP == ip && existing.Port == endpoint.Port && existing.Protocol == endpoint.Protocol && existing.active(now) {
+							already = true
+							break
+						}
+					}
+					if already {
+						continue
+					}
+					ban := ipBan{ClientID: clientID, IP: ip, Port: endpoint.Port, Protocol: endpoint.Protocol, Until: now.Add(ipBanDuration)}
 					if err := rt.ipBan(ctx, "ban", ban); err != nil {
 						note(err)
+						if !errors.Is(err, errIPLimitHelper) && !errors.Is(err, errIPLimitHelperOld) {
+							appliedEndpoints = append(appliedEndpoints, ban)
+						}
+						if ctx.Err() != nil {
+							l.synced = false
+						}
 						failed = true
 						break
 					}
+					appliedEndpoints = append(appliedEndpoints, ban)
 					pending = append(pending, ban)
 				}
 				if failed {
-					// 多端口封禁未完成时撤回本次新增规则，保留其他客户端仍需要的共享规则。
-					for _, ban := range pending {
+					// 多端口封禁未完成或单条命令结果不确定时撤回本次尝试，保留其他有效记录仍需要的共享规则。
+					for _, ban := range appliedEndpoints {
 						shared := false
 						for _, other := range bans {
-							if sameIPBanRule(ban, other) {
+							if other.active(now) && sameIPBanRule(ban, other) {
 								shared = true
 								break
 							}
@@ -456,24 +805,54 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 					}
 					continue
 				}
+				for _, ban := range appliedEndpoints {
+					recordTouched(ban)
+				}
 				bans = append(bans, pending...)
 				added = append(added, ip)
 				changed = true
 			}
 			if len(added) > 0 {
-				rt.logs.Add("iplimit.ban")
-				if now.Sub(l.notified[clientID]) >= ipNotifyCooldown {
-					l.notified[clientID] = now
-					notifyIPLimit(rt.state, rt, target, keep, added)
-				}
+				events = append(events, notifyEvent{clientID: clientID, target: target, keep: keep, added: added})
 			}
 		}
 	}
-	l.issue = issue
 	if changed {
 		data, _ := json.Marshal(ipLimitRecord{Bans: bans})
 		if _, err := rt.state.SaveDocument(ctx, ipLimitDocument, revision, data); err != nil {
-			l.issue = i18n.T("无法保存IP上限记录", "Cannot save IP limit records")
+			recoverCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ok := wasSynced
+			for _, rule := range touchedRules {
+				restore := "unban"
+				for _, old := range originalBans {
+					if valid(old) && sameIPBanRule(old, rule) {
+						restore = "ban"
+						break
+					}
+				}
+				if rt.ipBan(recoverCtx, restore, rule) != nil {
+					ok = false
+				}
+			}
+			cancel()
+			if !ok {
+				l.synced = false
+			}
+			issue = i18n.T("无法保存IP上限记录", "Cannot save IP limit records")
+			events = nil
+		}
+	}
+	l.mu.Lock()
+	if !keepPrevOnline {
+		l.online = nextOnline
+	}
+	l.issue = issue
+	l.mu.Unlock()
+	for _, ev := range events {
+		rt.logs.Add("iplimit.ban")
+		if now.Sub(l.notified[ev.clientID]) >= ipNotifyCooldown {
+			l.notified[ev.clientID] = now
+			notifyIPLimit(rt.state, rt, ev.target, ev.keep, ev.added)
 		}
 	}
 }
@@ -489,11 +868,11 @@ func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, keep, 
 		}
 		lang := telegramLang()
 		ports := []string{}
-		for _, endpoint := range target.endpoints {
-			ports = append(ports, fmt.Sprintf("%d/%s", endpoint.port, endpoint.protocol))
+		for _, endpoint := range target.Endpoints {
+			ports = append(ports, fmt.Sprintf("%d/%s", endpoint.Port, endpoint.Protocol))
 		}
 		text := fmt.Sprintf(i18n.Pick(lang, "🚫 <b>o-ui IP 上限</b>\n👤 客户端：<code>%s</code>（上限 %d）\n🔌 端口：%s\n⛔ 已封禁 10 分钟：%s\n✅ 保留：%s", "🚫 <b>o-ui IP limit</b>\n👤 Client: <code>%s</code> (limit %d)\n🔌 Ports: %s\n⛔ Banned for 10 minutes: %s\n✅ Kept: %s"),
-			html.EscapeString(target.name), target.limit, strings.Join(ports, ", "), html.EscapeString(strings.Join(banned, ", ")), html.EscapeString(strings.Join(keep, ", ")))
+			html.EscapeString(target.Name), target.Limit, strings.Join(ports, ", "), html.EscapeString(strings.Join(banned, ", ")), html.EscapeString(strings.Join(keep, ", ")))
 		_, _ = telegramBroadcast(ctx, rt.telegramIdentity(s), text)
 	}()
 }
@@ -520,9 +899,6 @@ type ipLimitClientView struct {
 
 func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
 	view := func(ctx context.Context) (map[string]any, error) {
-		l := rt.iplimit
-		l.mu.Lock()
-		defer l.mu.Unlock()
 		record, revision, err := readIPLimit(ctx, rt.state)
 		if err != nil {
 			return nil, err
@@ -531,7 +907,11 @@ func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
 		if err != nil {
 			return nil, err
 		}
-		targets := ipLimitTargets(workspace.Data)
+		online, issue := rt.iplimit.snapshot()
+		targets, _, targetsOK := rt.activeIPLimitTargets(workspace)
+		if !targetsOK {
+			targets = ipLimitTargets(workspace.Data)
+		}
 		clients := map[string]*ipLimitClientView{}
 		get := func(id string) *ipLimitClientView {
 			if clients[id] == nil {
@@ -539,11 +919,12 @@ func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
 			}
 			return clients[id]
 		}
-		for id, ips := range l.online {
+		for id, ips := range online {
 			get(id).Online = ips
 		}
 		now := time.Now()
-		for _, ban := range record.Bans {
+		bans, _ := dedupeIPBans(record.Bans, now)
+		for _, ban := range bans {
 			get(ban.ClientID).Banned = append(get(ban.ClientID).Banned, ban)
 			for id, target := range targets {
 				if id != ban.ClientID && target.matches(ban) {
@@ -551,7 +932,7 @@ func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
 				}
 			}
 		}
-		issue, helperErr := l.issue, ipLimitHelperReady()
+		helperErr := ipLimitHelperReady()
 		if helperErr != nil && issue == "" {
 			issue = helperErr.Error()
 		}
@@ -615,12 +996,12 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 			return 400, i18n.New("请选择有效封禁时长", "Select a valid ban duration")
 		}
 	}
-	// 与草稿保存串行，确认后不能因关联入站变化而操作另一个端口。
+	// 与草稿保存及自动采样串行，确认后不能因关联入站变化而操作另一个端口，也不阻塞只读状态查询。
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	l := rt.iplimit
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
 	workspace, err := rt.state.ReadDocument(ctx, "workspace")
 	if err != nil {
 		return 500, err
@@ -632,17 +1013,21 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 	if workspace.Revision != request.WorkspaceRevision || revision != request.Revision {
 		return 409, i18n.New("IP状态或客户端配置已变化，请刷新后重新确认", "IP status or client settings changed; refresh and confirm again")
 	}
+	if cand, running := rt.engine.Current(); running && cand.WorkspaceRevision != workspace.Revision {
+		return 409, i18n.New("客户端或入站修改尚未生效，请先应用配置后再操作IP封禁", "Client or inbound changes are not applied yet; apply the configuration before changing IP bans")
+	}
 	targets := ipLimitTargets(workspace.Data)
 	target, ok := targets[request.ClientID]
 	if !ok {
 		return 422, i18n.New("客户端或入站未启用，请刷新列表", "The client or inbound is not enabled; refresh the list")
 	}
 	now := time.Now()
+	dedupedRecordBans, _ := dedupeIPBans(record.Bans, now)
 	relevant := func(item ipBan) bool {
 		return item.IP == request.IP && (target.matches(item) || item.ClientID == request.ClientID)
 	}
 	known, wasBanned := false, false
-	bans := make([]ipBan, 0, len(record.Bans)+len(target.endpoints))
+	bans := make([]ipBan, 0, len(dedupedRecordBans)+len(target.Endpoints))
 	rules := []ipBan{}
 	addRule := func(ban ipBan) {
 		for _, item := range rules {
@@ -652,7 +1037,7 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 		}
 		rules = append(rules, ban)
 	}
-	for _, item := range record.Bans {
+	for _, item := range dedupedRecordBans {
 		if relevant(item) {
 			known, wasBanned = true, true
 			addRule(item)
@@ -660,11 +1045,13 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 			bans = append(bans, item)
 		}
 	}
+	l.mu.RLock()
 	for _, item := range l.online[request.ClientID] {
 		if item.IP == request.IP {
 			known = true
 		}
 	}
+	l.mu.RUnlock()
 	if action == "unban" && !wasBanned {
 		return 404, i18n.New("没有这条封禁记录，可能已到期解封", "No such ban; it may have expired")
 	}
@@ -674,15 +1061,15 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 	if action == "ban" {
 		// 旧关联的残留规则先保留，交由采样清理；新封禁只写当前目标。
 		rules = nil
-		for _, endpoint := range target.endpoints {
-			ban := ipBan{ClientID: request.ClientID, IP: request.IP, Port: endpoint.port, Protocol: endpoint.protocol, Manual: true, Permanent: request.Minutes == 0}
+		for _, endpoint := range target.Endpoints {
+			ban := ipBan{ClientID: request.ClientID, IP: request.IP, Port: endpoint.Port, Protocol: endpoint.Protocol, Manual: true, Permanent: request.Minutes == 0}
 			if !ban.Permanent {
 				ban.Until = now.Add(time.Duration(request.Minutes) * time.Minute)
 			}
 			bans = append(bans, ban)
 			addRule(ban)
 		}
-		for _, item := range record.Bans {
+		for _, item := range dedupedRecordBans {
 			if relevant(item) && !target.matches(item) {
 				bans = append(bans, item)
 			}
@@ -695,8 +1082,8 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 		ok := true
 		for _, rule := range applied {
 			restore := "unban"
-			for _, old := range record.Bans {
-				if sameIPBanRule(old, rule) {
+			for _, old := range dedupedRecordBans {
+				if old.active(now) && sameIPBanRule(old, rule) {
 					restore = "ban"
 					break
 				}
@@ -707,15 +1094,33 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 		}
 		if !ok {
 			l.synced = false
-			l.issue = i18n.T("IP操作保存与回退失败，正在重新同步防火墙，请刷新检查", "Saving and rollback failed; the firewall is being resynchronized, refresh to check")
+			l.setIssue(i18n.T("IP操作保存与回退失败，正在重新同步防火墙，请刷新检查", "Saving and rollback failed; the firewall is being resynchronized, refresh to check"))
 		}
 		return ok
 	}
 	for _, rule := range rules {
 		if err := rt.ipBan(ctx, action, rule); err != nil {
-			l.issue = err.Error()
+			// 单条命令失败可能处于跨后端部分生效状态，先尽力恢复该条原状；恢复也失败则标记重同步。
+			if !errors.Is(err, errIPLimitHelper) && !errors.Is(err, errIPLimitHelperOld) {
+				recoverCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				restore := "unban"
+				for _, old := range dedupedRecordBans {
+					if old.active(now) && sameIPBanRule(old, rule) {
+						restore = "ban"
+						break
+					}
+				}
+				if rt.ipBan(recoverCtx, restore, rule) != nil {
+					l.synced = false
+				}
+				cancel()
+			} else if ctx.Err() != nil {
+				l.synced = false
+			}
+			l.setIssue(err.Error())
 			if !rollback() {
-				return 500, errors.New(l.issue)
+				_, issue := l.snapshot()
+				return 500, errors.New(issue)
 			}
 			return 502, err
 		}
@@ -724,10 +1129,11 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 	data, _ := json.Marshal(ipLimitRecord{Bans: bans})
 	if _, err := rt.state.SaveDocument(ctx, ipLimitDocument, revision, data); err != nil {
 		if !rollback() {
-			return 500, errors.New(l.issue)
+			_, issue := l.snapshot()
+			return 500, errors.New(issue)
 		}
 		return 500, i18n.New("IP操作未保存，已恢复原规则，请刷新后重试", "IP change was not saved; the previous rule was restored, refresh and retry")
 	}
-	l.issue = ""
+	l.setIssue("")
 	return 200, nil
 }
