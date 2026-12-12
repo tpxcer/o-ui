@@ -10,6 +10,7 @@ import (
 	"html"
 	"independent-panel/internal/config"
 	"independent-panel/internal/i18n"
+	"independent-panel/internal/traffic"
 	"io"
 	"math/big"
 	mathrand "math/rand/v2"
@@ -195,7 +196,7 @@ func backButton(lang string) [][]tgButton {
 }
 
 // telegramData读取入站草稿与流量账本；只读，不需要rt.mu。
-func (rt *Runtime) telegramData(ctx context.Context) (workspaceDraft, int64, map[string]trafficSnapshot, error) {
+func (rt *Runtime) telegramData(ctx context.Context, live bool) (workspaceDraft, int64, map[string]trafficSnapshot, error) {
 	doc, err := rt.state.ReadDocument(ctx, "workspace")
 	if err != nil {
 		return workspaceDraft{}, 0, nil, err
@@ -208,20 +209,61 @@ func (rt *Runtime) telegramData(ctx context.Context) (workspaceDraft, int64, map
 	if err != nil {
 		return draft, doc.Revision, nil, err
 	}
-	running := rt.engine.Status().Running
+	candidate, running := rt.engine.Current()
+	now := time.Now()
+	collecting := live && running && candidate.StatsAddress != ""
+	var views map[string]*ipLimitClientView
+	if collecting && ledger.SampledAt != nil && now.Sub(*ledger.SampledAt) >= -5*time.Second && now.Sub(*ledger.SampledAt) <= 10*time.Second {
+		targets, gen, known := rt.activeIPLimitTargets(doc)
+		if !known {
+			targets = ipLimitTargetsFromDraft(draft)
+		}
+		sample := rt.iplimit.snapshotFor(gen, now)
+		if sample.state == "ready" && gen.running {
+			if record, _, err := readIPLimit(ctx, rt.state); err == nil {
+				views = ipLimitClients(sample.online, record, targets, known, now)
+			}
+		}
+	}
+	return draft, doc.Revision, telegramSnapshots(draft, ledger, views, running, collecting, now), nil
+}
+
+// 机器人查询只认活跃 IP，上下线通知仍用近期流量启动会话。
+func telegramSnapshots(draft workspaceDraft, ledger traffic.Ledger, views map[string]*ipLimitClientView, running, collecting bool, now time.Time) map[string]trafficSnapshot {
+	var available map[string]ipLimitTarget
+	if views != nil {
+		available = ipLimitTargetsFromDraft(draft)
+	}
 	traffic := map[string]trafficSnapshot{}
 	for _, client := range draft.Clients {
 		count := ledger.Totals[client.ID]
 		seen := ledger.LastOnline[client.ID]
-		traffic[client.ID] = trafficSnapshot{up: count.Uplink, down: count.Downlink, lastOnline: seen, online: running && !seen.IsZero() && time.Since(seen) <= 2*time.Minute}
+		_, enabled := available[client.ID]
+		limit := clientLimit{Quota: quotaBytes(client.QuotaGB), ExpiresAt: client.ExpiresAt}
+		traffic[client.ID] = trafficSnapshot{
+			up: count.Uplink, down: count.Downlink, lastOnline: seen,
+			recentTraffic: running && !seen.IsZero() && now.Sub(seen) <= 2*time.Minute,
+			online:        enabled && !blocked(limit, count, now) && views[client.ID].hasActiveIP(),
+			unknown:       collecting && views == nil,
+		}
 	}
-	return draft, doc.Revision, traffic, nil
+	return traffic
 }
 
 type trafficSnapshot struct {
-	up, down   uint64
-	lastOnline time.Time
-	online     bool
+	up, down        uint64
+	lastOnline      time.Time
+	online, unknown bool
+	recentTraffic   bool // 仅用于上下线通知的流量防抖。
+}
+
+func onlineUnknown(traffic map[string]trafficSnapshot) bool {
+	for _, t := range traffic {
+		if t.unknown {
+			return true
+		}
+	}
+	return false
 }
 
 // humanBytes与网页一致按十进制自动单位。
@@ -262,14 +304,18 @@ func (rt *Runtime) telegramStatus(ctx context.Context, lang string) string {
 	if nic := rt.monitor.Snapshot().Network; nic != nil && nic.Upload != nil && nic.Download != nil {
 		lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "📶 网卡总速度：🔼 %s/s · 🔽 %s/s", "📶 NIC speed: 🔼 %s/s · 🔽 %s/s"), humanBytes(uint64(*nic.Upload)), humanBytes(uint64(*nic.Download))))
 	}
-	if _, _, traffic, err := rt.telegramData(ctx); err == nil {
+	if _, _, traffic, err := rt.telegramData(ctx, true); err == nil {
 		online := 0
 		for _, t := range traffic {
 			if t.online {
 				online++
 			}
 		}
-		lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🟢 在线客户端：%d 个", "🟢 Online clients: %d"), online))
+		if onlineUnknown(traffic) {
+			lines = append(lines, i18n.Pick(lang, "🟠 在线状态暂不可用", "🟠 Online status unavailable"))
+		} else {
+			lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🟢 在线客户端：%d 个", "🟢 Online clients: %d"), online))
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -284,7 +330,7 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 		reply("❌ "+prefix+html.EscapeString(i18n.Translate(err.Error(), lang)), backButton(lang))
 	}
 	action, argument, _ := strings.Cut(data, ":")
-	draft, revision, traffic, err := rt.telegramData(ctx)
+	draft, revision, traffic, err := rt.telegramData(ctx, action == "on" || action == "cl" || action == "c")
 	if err != nil && action != "bk" && action != "rx" && action != "rxc" && action != "up" && action != "upc" {
 		failed(say("读取数据失败：", "Failed to read data: "), err)
 		return
@@ -324,7 +370,11 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 		}
 		reply(strings.Join(lines, "\n"), backButton(lang))
 	case "on":
-		lines := []string{say("🟢 <b>在线客户端</b>（最近 2 分钟有流量）", "🟢 <b>Online clients</b> (traffic in the last 2 minutes)")}
+		if onlineUnknown(traffic) {
+			reply(say("🟠 在线状态暂不可用，请稍后重试。", "🟠 Online status unavailable. Try again later."), backButton(lang))
+			return
+		}
+		lines := []string{say("🟢 <b>在线客户端</b>（有未封禁的在线 IP）", "🟢 <b>Online clients</b> (active, unblocked IPs)")}
 		for _, client := range draft.Clients {
 			if traffic[client.ID].online {
 				lines = append(lines, fmt.Sprintf("👤 <b>%s</b> · 📍 %s", html.EscapeString(client.Name), html.EscapeString(linkedNames(client))))
@@ -408,6 +458,8 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 			mark := "⚪"
 			if !client.Enabled {
 				mark = "⛔"
+			} else if traffic[client.ID].unknown {
+				mark = "🟠"
 			} else if traffic[client.ID].online {
 				mark = "🟢"
 			}
@@ -425,6 +477,9 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 		}
 		keyboard = append(keyboard, backButton(lang)...)
 		title := fmt.Sprintf(say("👤 <b>客户端</b>（共 %d 个）\n🟢 在线 · ⚪ 离线 · ⛔ 停用", "👤 <b>Clients</b> (%d total)\n🟢 online · ⚪ offline · ⛔ disabled"), len(draft.Clients))
+		if onlineUnknown(traffic) {
+			title += say("\n🟠 在线状态暂不可用", "\n🟠 Online status unavailable")
+		}
 		if len(draft.Clients) == 0 {
 			title = say("📭 还没有客户端", "📭 No clients yet")
 		}
@@ -564,6 +619,8 @@ func clientDetail(client clientDraft, inbound string, t trafficSnapshot, lang st
 	state := say("⚪ 离线", "⚪ Offline")
 	if !client.Enabled {
 		state = say("⛔ 已停用", "⛔ Disabled")
+	} else if t.unknown {
+		state = say("🟠 在线状态暂不可用", "🟠 Online status unavailable")
 	} else if t.online {
 		state = say("🟢 在线", "🟢 Online")
 	}

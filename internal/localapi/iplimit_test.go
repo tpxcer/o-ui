@@ -185,12 +185,18 @@ func TestIPLimitTickBansUnbansAndRebuilds(t *testing.T) {
 	sampleErr = true
 	rt.ipLimitTick(ctx, t1.Add(40*time.Second))
 	sampleErr = false
+	if view := call("GET", "/api/runtime/iplimit", "", 200); view["sampleState"] != "failed" || view["sampledAt"] == nil {
+		t.Fatal("failed sampling must keep the last successful timestamp and report failure")
+	}
 	if got := take(); len(got) != 0 || len(record().Bans) != 1 {
 		t.Fatal("transient sampling failure must not lift active auto-ban", got, record().Bans)
 	}
 	// 新IP离线后，未满10分钟也自动提前解除封禁。
 	delete(online, "client-client-one")
 	rt.ipLimitTick(ctx, t1.Add(50*time.Second))
+	if view := call("GET", "/api/runtime/iplimit", "", 200); view["sampleState"] != "ready" || len(view["clients"].(map[string]any)) != 0 {
+		t.Fatal("an empty successful sample must clear the failure")
+	}
 	if got := take(); !reflect.DeepEqual(got, []string{"unban 203.0.113.1 18443 tcp"}) || len(record().Bans) != 0 {
 		t.Fatal("new IP going offline should automatically lift the 10-minute ban", got, record().Bans)
 	}
@@ -398,6 +404,7 @@ func TestManualIPBanSaveFailureRestoresRule(t *testing.T) {
 	s, rt, _, _ := subscriptionFixture(t)
 	previous := runIPBan
 	t.Cleanup(func() { runIPBan = previous })
+	rt.iplimit.sampledAt = time.Now()
 	rt.iplimit.online["client-one"] = []onlineIP{{IP: "203.0.113.7", LastSeen: time.Now()}}
 	doc, _ := s.ReadDocument(context.Background(), "workspace")
 	calls := []string{}
@@ -414,6 +421,7 @@ func TestManualIPBanSaveFailureRestoresRule(t *testing.T) {
 	}
 	// 单条命令失败（例如 iptables 删除后后续 nft 清理失败）时，也会尽力按原状态恢复该失败条目。
 	s2, rt2, _, _ := subscriptionFixture(t)
+	rt2.iplimit.sampledAt = time.Now()
 	rt2.iplimit.online["client-one"] = []onlineIP{{IP: "203.0.113.7", LastSeen: time.Now()}}
 	doc2, _ := s2.ReadDocument(context.Background(), "workspace")
 	calls2 := []string{}
@@ -668,20 +676,21 @@ func TestIPLimitSnapshotIsolatedByEngineGen(t *testing.T) {
 	l.mu.Lock()
 	l.online = map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: time.Unix(1700000001, 0)}}}
 	l.onlineGen = g1
+	now := time.Now()
+	l.sampledAt = now
 	l.issue = "warn"
 	l.mu.Unlock()
 
-	if snap, issue := l.snapshotFor(g0); len(snap) != 0 || issue != "warn" {
-		t.Fatalf("stopped engine generation must hide previous online snapshot, got snap=%+v issue=%q", snap, issue)
+	for _, gen := range []engineGen{g0, g2, g3} {
+		if snap := l.snapshotFor(gen, now); len(snap.online) != 0 || snap.state != "pending" || !snap.sampledAt.IsZero() || snap.issue != "warn" {
+			t.Fatal("must hide online data and timestamp across engine generations")
+		}
 	}
-	if snap, _ := l.snapshotFor(g2); len(snap) != 0 {
-		t.Fatalf("restarted engine generation must hide previous online snapshot, got %+v", snap)
+	if snap := l.snapshotFor(g1, now); snap.state != "ready" || len(snap.online["client-a"]) != 1 || snap.issue != "warn" {
+		t.Fatal("a helper warning does not invalidate a successful sample")
 	}
-	if snap, _ := l.snapshotFor(g3); len(snap) != 0 {
-		t.Fatalf("different workspace revision must hide previous online snapshot, got %+v", snap)
-	}
-	if snap, issue := l.snapshotFor(g1); len(snap["client-a"]) != 1 || issue != "warn" {
-		t.Fatalf("matching engine generation should expose snapshot, got snap=%+v issue=%q", snap, issue)
+	if snap := l.snapshotFor(g1, now.Add(31*time.Second)); snap.state != "stale" || len(snap.online) != 0 {
+		t.Fatal("expired sample must not report online users")
 	}
 }
 
@@ -695,8 +704,7 @@ func TestIPLimitViewExposesAppliedEndpointsOnlyWhenKnown(t *testing.T) {
 		},
 	}
 	payload := buildIPLimitViewPayload(
-		map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: now}}},
-		"",
+		ipSample{state: "ready", online: map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: now}}}},
 		ipLimitRecord{Bans: []ipBan{{ClientID: "client-a", IP: "203.0.113.7", Port: 18443, Protocol: "tcp", Until: now.Add(time.Minute)}}},
 		3,
 		2,
@@ -724,8 +732,7 @@ func TestIPLimitViewExposesAppliedEndpointsOnlyWhenKnown(t *testing.T) {
 	}
 
 	unknown := buildIPLimitViewPayload(
-		map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: now}}},
-		"",
+		ipSample{state: "ready", online: map[string][]onlineIP{"client-a": {{IP: "203.0.113.7", LastSeen: now}}}},
 		ipLimitRecord{},
 		3,
 		2,

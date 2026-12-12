@@ -19,7 +19,7 @@ func TestOnlineChangesAnnouncesOnceAndOffline(t *testing.T) {
 	clients := []clientDraft{{ID: "a", Name: "a<b", Enabled: true}, {ID: "b", Name: "idle", Enabled: true}}
 	sessions := map[string]onlineSession{}
 	snap := func(up, down uint64, last, now time.Time) map[string]trafficSnapshot {
-		return map[string]trafficSnapshot{"a": {up: up, down: down, lastOnline: last, online: now.Sub(last) <= 2*time.Minute}}
+		return map[string]trafficSnapshot{"a": {up: up, down: down, lastOnline: last, recentTraffic: now.Sub(last) <= 2*time.Minute}}
 	}
 	step := func(now time.Time, traffic map[string]trafficSnapshot, want int) []onlineEvent {
 		t.Helper()

@@ -22,6 +22,41 @@ test('基础路由按出站与字段读写同一条规则，空值时删除', ()
   assert.equal(rules.length, 2, '混合条件的自定义规则不被基础路由改写');
 });
 
+test('基础路由只读写全局单条件，保留分流顺序及用户、入站限制', () => {
+  const simple = (domain: string) => ({ type: 'field', outboundTag: 'direct', domain: [domain] });
+  const scoped = { ...simple('private.test'), inboundTag: ['in-a'], user: ['client-a'] };
+  const mixed = { ...simple('mixed.test'), port: '443' };
+  const rules = [simple('first.test'), scoped, mixed, simple('last.test')];
+  const shown = ruleValues(rules, 'direct', 'domain');
+  assert.deepEqual(shown, ['first.test', 'last.test']);
+  assert.deepEqual(setRuleValues(rules, 'direct', 'domain', [...shown, 'added.test']), [
+    { ...rules[0], domain: ['first.test', 'added.test'] }, scoped, mixed, rules[3],
+  ]);
+  assert.deepEqual(setRuleValues(rules, 'direct', 'domain', ['last.test']), [scoped, mixed, rules[3]]);
+  assert.deepEqual(setRuleValues([scoped], 'direct', 'domain', ['added.test']), [simple('added.test'), scoped]);
+  assert.deepEqual(ruleValues([{ ...scoped, ip: ['geoip:private'] }], 'direct', 'ip'), []);
+  assert.equal(ruleForm(simple('regexp:^a{1,3}$')), null);
+});
+
+test('基础 BT 开关保留同条的其他协议、其他规则及用户限定的 BT 规则', () => {
+  const bt = { type: 'field', outboundTag: 'block', protocol: ['bittorrent'] };
+  const scoped = { ...bt, user: ['client-a'] };
+  const quic = { ...bt, protocol: ['quic'] };
+  const rules = [scoped, { ...bt, protocol: ['quic', 'bittorrent'] }, bt];
+  assert.deepEqual(setRuleValues(rules, 'block', 'protocol', []), [scoped, quic]);
+  assert.deepEqual(ruleValues([scoped, quic], 'block', 'protocol'), []);
+  assert.deepEqual(setRuleValues([scoped, quic], 'block', 'protocol', ['bittorrent']), [scoped, rules[1]]);
+});
+
+test('不完整的出站表单回退到 JSON，字段顺序不同仍能编辑', () => {
+  const base = { settings: { servers: [{ port: 1080, address: 'end.example.test' }] }, protocol: 'socks', tag: 'end' };
+  assert.deepEqual(outboundFromForm(outboundForm(base)!), base);
+  assert.equal(outboundForm({ ...base, proxySettings: { tag: 'upstream' } }), null);
+  assert.equal(outboundForm({ tag: 'direct', protocol: 'freedom', settings: {}, streamSettings: { sockopt: { dialerProxy: 'upstream' } } }), null);
+  assert.equal(outboundForm({ ...base, settings: { servers: [...base.settings.servers, ...base.settings.servers] } }), null);
+  assert.equal(outboundForm({ ...base, sendThrough: '192.0.2.1' }), null);
+});
+
 test('路由规则表单参照OUI：入站、用户、来源、VLESS路由、属性等条件，往返一致', () => {
   const form = { ...emptyRule(), domain: 'geosite:openai, example.com', port: '443', sourceIP: '10.0.0.0/8', network: 'tcp,udp', protocol: ['tls'], inboundTag: ['in-a'], user: 'client-b', vlessRoute: '53,443', attrs: [[':method', 'GET'], ['', 'ignored']] as [string, string][], balancerTag: 'auto' };
   const rule = ruleFromForm(form);

@@ -110,6 +110,7 @@ func TestBrowserFixture(t *testing.T) {
 			}
 			return "test-only: host firewall untouched", nil
 		}
+		rt.iplimit.sampledAt = time.Now()
 		rt.iplimit.online["client-one"] = []onlineIP{{IP: "203.0.113.7", LastSeen: time.Now()}, {IP: "2001:db8::7", LastSeen: time.Now()}}
 	}
 	if os.Getenv("PANEL_BROWSER_SUBSCRIPTION_QA") == "1" {

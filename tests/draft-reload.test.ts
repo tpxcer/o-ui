@@ -652,7 +652,7 @@ test('在线状态与活跃未封禁 IP 关联：无活跃 IP、停机、失败�
   const client = state.clients[0], id = client.id, inbound = state.inbounds.find(item => item.id === client.inboundId)!;
   const inboundId = inbound.id, port = inbound.port, protocol = inbound.preset === 'hy2' ? 'udp' : 'tcp';
   let samples = 0;
-  let ipScenario: 'none-recent' | 'active-old' | 'banned-only' | 'error' | 'stopped-with-ip' = 'none-recent';
+  let ipScenario: 'none-recent' | 'active-old' | 'banned-only' | 'error' | 'stopped-with-ip' | 'failed' | 'stale' | 'pending' | 'shared' = 'none-recent';
   const start = Date.now();
   await withPage(async url => {
     const path = String(url);
@@ -667,6 +667,13 @@ test('在线状态与活跃未封禁 IP 关联：无活跃 IP、停机、失败�
       if (ipScenario === 'error') throw new Error('iplimit failed');
       const nowISO = new Date(start + samples * 2000).toISOString();
       const until = new Date(start + 10 * 60000).toISOString();
+      if (ipScenario === 'failed' || ipScenario === 'stale' || ipScenario === 'pending') {
+        return Response.json({ enforced: true, issue: '', revision: 1, workspaceRevision: 1, serverTime: nowISO, clients: {}, sampleState: ipScenario });
+      }
+      if (ipScenario === 'shared') {
+        const endpoints = [{ port, protocol }, { port: port + 1, protocol }];
+        return Response.json({ enforced: true, issue: '', revision: 1, workspaceRevision: 1, serverTime: nowISO, sampleState: 'ready', sampledAt: nowISO, clients: { [id]: { online: [{ ip: '192.0.2.1', lastSeen: nowISO }], banned: [], exempt: [], endpoints } } });
+      }
       const clients = ipScenario === 'none-recent' ? {}
         : (ipScenario === 'active-old' || ipScenario === 'stopped-with-ip') ? { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [], exempt: [] } }
         : { [id]: { online: [{ ip: '203.0.113.7', lastSeen: nowISO }], banned: [{ ip: '203.0.113.7', until, port, protocol }], exempt: [] } };
@@ -721,8 +728,17 @@ test('在线状态与活跃未封禁 IP 关联：无活跃 IP、停机、失败�
     html = root.querySelector('#list-content').innerHTML;
     assert.match(html, /— \/ ∞ 在线 IP/);
     assert.doesNotMatch(html, /status-badge is-online|speed-pair/);
-    assert.match(liveModal.innerHTML, /在线 <small>0<\/small>/);
+    assert.match(liveModal.innerHTML, /在线 <small>—<\/small>/);
     assert.match(liveModal.innerHTML, /在线 IP 状态读取失败/);
+    for (const scenario of ['failed', 'stale', 'pending'] as const) {
+      ipScenario = scenario;
+      poll.callback(); await settle();
+      html = root.querySelector('#list-content').innerHTML;
+      assert.match(html, /— \/ ∞ 在线 IP/);
+      assert.match(html, scenario === 'pending' ? /等待采集/ : /采集异常/);
+      assert.match(liveModal.innerHTML, /在线 <small>—<\/small>/);
+      assert.doesNotMatch(liveModal.innerHTML, /当前没有未封禁的在线 IP/);
+    }
     liveModal.close(); await settle();
     // 场景 6：切到入站页后同样轮询 runtime/iplimit 并驱动心跳点。
     ipScenario = 'active-old';
@@ -731,6 +747,10 @@ test('在线状态与活跃未封禁 IP 关联：无活跃 IP、停机、失败�
     root.groups.set('[data-inbound-dot]', [dot]);
     management.render('inbounds'); await settle();
     assert.match(dot.outerHTML ?? '', new RegExp(`class="inbound-dot is-online" data-inbound-dot="${inboundId}"`));
+    ipScenario = 'shared';
+    poll.callback(); await settle();
+    assert.doesNotMatch(dot.outerHTML ?? '', /is-online/);
+    assert.match(dot.outerHTML ?? '', /实际接入的入站未知/);
     ipScenario = 'none-recent';
     poll.callback(); await settle();
     assert.match(dot.outerHTML ?? '', new RegExp(`class="inbound-dot is-on" data-inbound-dot="${inboundId}"`));
@@ -822,7 +842,7 @@ test('迟到 IP 响应不覆盖更新后的封禁或失败状态', async () => {
     assert.doesNotMatch(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
     holdNextIP!(Response.json(onlineView(wsRev))); holdNextIP = null; await settle();
     assert.doesNotMatch(root.querySelector('#list-content').innerHTML, /status-badge is-online/);
-    assert.match(errModal.innerHTML, /在线 <small>0<\/small>/);
+    assert.match(errModal.innerHTML, /在线 <small>—<\/small>/);
     errModal.close(); await settle();
     // 2. 保存上限后的补读挂起，关窗重开手动封禁成功后补读才返回，不得覆盖为 1 / 2 在线。
     clickWorkspace(root, 'op', 'iplimit', id); await settle();
@@ -911,7 +931,7 @@ test('核心停机重启、封禁期间后台轮询与弹窗首次失败后后�
     clickWorkspace(root, 'op', 'iplimit', id); await settle();
     const recoverModal = dialogs.at(-1)!;
     assert.match(recoverModal.innerHTML, /first read failed/);
-    assert.match(recoverModal.innerHTML, /在线 <small>0<\/small>/);
+    assert.match(recoverModal.innerHTML, /在线 <small>—<\/small>/);
     const limitFocus = recoverModal.querySelector('[data-ip-limit]');
     limitFocus.dataset.ipLimit = '';
     recoverModal.contains = ((el: unknown) => el === limitFocus) as unknown as () => boolean;
@@ -960,7 +980,7 @@ test('核心停机重启、封禁期间后台轮询与弹窗首次失败后后�
     management.setRuntime({ running: true, version: '26.7.28', workspaceRevision: 1, settingsRevision: 1, inbounds: 1, startedAt: '2026-12-09T01:05:00Z' }, Date.now());
     assert.match(html(), /— \/ ∞ 在线 IP/);
     assert.doesNotMatch(html(), /status-badge is-online/);
-    assert.match(restartModal.innerHTML, /在线 <small>0<\/small>/);
+    assert.match(restartModal.innerHTML, /在线 <small>—<\/small>/);
     finishNewGen(Response.json(onlineView)); await settle();
     assert.match(html(), /1 \/ ∞ 在线 IP/);
     assert.match(restartModal.innerHTML, /在线 <small>1<\/small>/);

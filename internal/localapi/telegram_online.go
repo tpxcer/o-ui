@@ -53,7 +53,7 @@ func onlineChanges(sessions map[string]onlineSession, clients []clientDraft, tra
 		t := traffic[client.ID]
 		session, exists := sessions[client.ID]
 		if !exists {
-			if t.online {
+			if t.recentTraffic {
 				sessions[client.ID] = onlineSession{start: now, up: t.up, down: t.down}
 			}
 			continue
@@ -281,20 +281,6 @@ func mergeIPs(ips, more []string) []string {
 	return ips
 }
 
-// onlineIPs读取IP上限采样到的当前在线IP（每10秒一次；Xray不统计本机回环地址）。
-func (rt *Runtime) onlineIPs(clientID string) []string {
-	if rt.iplimit == nil {
-		return nil
-	}
-	rt.iplimit.mu.RLock()
-	defer rt.iplimit.mu.RUnlock()
-	ips := []string{}
-	for _, item := range rt.iplimit.online[clientID] {
-		ips = append(ips, item.IP)
-	}
-	return ips
-}
-
 // 开启了通知的客户端单独存一份文档：切换开关不改入站草稿，不会重启Xray。
 const telegramNotifyDocument = "telegram-notify"
 
@@ -397,7 +383,7 @@ func registerTelegramNotify(mux *http.ServeMux, state *store.Store) {
 }
 
 func (rt *Runtime) notifyOnline(ctx context.Context, s telegramSettings, sessions map[string]onlineSession, now time.Time) {
-	draft, _, traffic, err := rt.telegramData(ctx)
+	draft, _, traffic, err := rt.telegramData(ctx, false)
 	if err != nil {
 		return
 	}
@@ -432,12 +418,21 @@ func (rt *Runtime) notifyOnline(ctx context.Context, s telegramSettings, session
 		}
 		return seen
 	}
+	// 每轮通知只读取一次当前核心的有效 IP 快照，避免混用重启前的连接。
+	sample := rt.iplimit.snapshotFor(rt.currentEngineGen(), now)
+	onlineIPs := func(id string) []string {
+		ips := []string{}
+		for _, item := range sample.online[id] {
+			ips = append(ips, item.IP)
+		}
+		return ips
+	}
 	byID := map[string]clientDraft{}
 	for _, client := range clients {
 		byID[client.ID] = client
 	}
 	for id, session := range sessions {
-		current := rt.onlineIPs(id)
+		current := onlineIPs(id)
 		session.ips = mergeIPs(session.ips, current)
 		session.inbounds = attribute(byID[id], session.inbounds, current)
 		sessions[id] = session
@@ -445,7 +440,7 @@ func (rt *Runtime) notifyOnline(ctx context.Context, s telegramSettings, session
 	for _, event := range events {
 		ips, seen := event.session.ips, event.session.inbounds
 		if event.online {
-			current := rt.onlineIPs(event.client.ID)
+			current := onlineIPs(event.client.ID)
 			ips = mergeIPs(slices.Clone(ips), current)
 			seen = attribute(event.client, maps.Clone(seen), current)
 		}

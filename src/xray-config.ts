@@ -26,21 +26,34 @@ export const blockDomainOptions: [string, string][] = [['geosite:category-ads-al
 export const directIPOptions: [string, string][] = [['geoip:private', t('内网 IP', 'Private IPs')], ['geoip:cn', t('🇨🇳 中国', '🇨🇳 China')], ['geoip:ir', t('🇮🇷 伊朗', '🇮🇷 Iran')], ['geoip:ru', t('🇷🇺 俄罗斯', '🇷🇺 Russia')]];
 export const directDomainOptions: [string, string][] = [['geosite:cn', t('🇨🇳 中国网站', '🇨🇳 China')], ['regexp:.*\\.cn$', '🇨🇳 .cn'], ['geosite:apple', 'Apple'], ['geosite:google', 'Google'], ['geosite:openai', 'OpenAI'], ['geosite:netflix', 'Netflix'], ['geosite:speedtest', 'Speedtest']];
 
+// 基础配置只管理全局单条件规则，协议开关只管理其中的 BT。
+function basicRule(rule: Json, outboundTag: string, property: string): boolean {
+  return rule.type === 'field' && rule.outboundTag === outboundTag && Array.isArray(rule[property])
+    && Object.keys(rule).every(key => ['type', 'outboundTag', property].includes(key));
+}
+
+function basicValue(property: string, value: string): boolean {
+  return property !== 'protocol' || value === 'bittorrent';
+}
+
 export function ruleValues(rules: Json[], outboundTag: string, property: string): string[] {
-  return rules.flatMap(rule => rule.outboundTag === outboundTag && property in rule ? list(rule[property]) : []);
+  return rules.flatMap(rule => basicRule(rule, outboundTag, property) ? list(rule[property]).filter(value => basicValue(property, value)) : []);
 }
 
 export function setRuleValues(rules: Json[], outboundTag: string, property: string, values: string[]): Json[] {
+  // 旧项目留在原规则中，避免隔着其他规则合并而改变匹配优先级。
+  const existing = new Set(ruleValues(rules, outboundTag, property));
+  const wanted = new Set(values);
+  const added = [...wanted].filter(value => !existing.has(value));
   let inserted = false;
   const next: Json[] = [];
   for (const rule of rules) {
-    if (rule.outboundTag === outboundTag && property in rule && Object.keys(rule).every(key => ['type', 'outboundTag', property].includes(key))) {
-      if (!inserted && values.length) { next.push({ ...rule, [property]: values }); inserted = true; }
-      continue;
-    }
-    next.push(rule);
+    if (!basicRule(rule, outboundTag, property)) { next.push(rule); continue; }
+    const kept = list(rule[property]).filter(value => !basicValue(property, value) || wanted.has(value));
+    if (!inserted) { kept.push(...added); inserted = true; }
+    if (kept.length) next.push({ ...rule, [property]: kept });
   }
-  if (!inserted && values.length) next.unshift({ type: 'field', outboundTag, [property]: values });
+  if (!inserted && added.length) next.unshift({ type: 'field', outboundTag, [property]: added });
   return next;
 }
 
@@ -56,6 +69,7 @@ const ruleKeys = ['type', 'domain', 'ip', 'port', 'source', 'sourceIP', 'sourceP
 
 export function ruleForm(rule: Json): RuleForm | null {
   if (Object.keys(rule).some(key => !ruleKeys.includes(key))) return null;
+  if (list(rule.domain).some(value => /[\n,]/.test(value))) return null;
   const attrs = rule.attrs ?? {};
   if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs) || Object.values(attrs).some(value => typeof value !== 'string')) return null;
   const text = (value: unknown) => typeof value === 'string' ? value : '';
@@ -117,7 +131,22 @@ export function outboundAddress(outbound: Json): string {
   return address ? `${address}${port ? `:${port}` : ''}` : '';
 }
 
+// 仅当表单能完整还原出站时才允许普通编辑。对象键顺序无关，数组顺序必须保留。
+function sameJSON(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  return Object.keys(a).length === Object.keys(b).length
+    && Object.entries(a).every(([key, value]) => Object.hasOwn(b, key) && sameJSON(value, (b as Json)[key]));
+}
+
 export function outboundForm(outbound: Json): OutboundForm | null {
+  const form = readOutboundFields(outbound);
+  if (!form) return null;
+  try { return sameJSON(outbound, outboundFromForm(form)) ? form : null; }
+  catch { return null; }
+}
+
+function readOutboundFields(outbound: Json): OutboundForm | null {
   const form = emptyOutbound();
   const protocol = str(outbound.protocol);
   if (!outboundProtocolOptions.some(([key]) => key === protocol)) return null;

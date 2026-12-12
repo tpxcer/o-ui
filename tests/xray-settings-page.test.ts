@@ -17,7 +17,17 @@ class Node {
   onConfirm?: () => boolean;
   handlers = new Map<string, (event: any) => void>();
   addEventListener(name: string, handler: (event: any) => void) { this.handlers.set(name, handler); }
-  querySelector(selector: string): Node | null { if (this.className !== 'confirm-dialog') return null; if (!this.elements.has(selector)) this.elements.set(selector, new Node()); return this.elements.get(selector)!; }
+  classList = { add() {}, remove() {} };
+  insertAdjacentHTML() {}
+  querySelector(selector: string): Node | null {
+    if (!this.className) return null;
+    if (!this.elements.has(selector)) {
+      const node = new Node();
+      if (selector === 'form') node.className = 'form';
+      this.elements.set(selector, node);
+    }
+    return this.elements.get(selector)!;
+  }
   querySelectorAll() { return []; }
   contains() { return false; }
   focus() {}
@@ -27,11 +37,12 @@ class Node {
   close() { this.open = false; }
 }
 function page(fetcher: (url: string, options?: RequestInit) => Promise<Response>, confirmation = { answer: true, count: 0 }) {
-  const root = new Node();
+  const root = new Node(), dialogs: Node[] = [];
   const values = {
+    FormData: class { get() { return dialogs[0].innerHTML.match(/<textarea name="json"[^>]*>([\s\S]*?)<\/textarea>/)?.[1].replaceAll('&quot;', '"'); } },
     fetch: fetcher, location: { protocol: 'http:' }, CSS: { escape: (value: string) => value },
     window: { setInterval() {}, addEventListener() {}, removeEventListener() {} },
-    document: { createElement: () => { const node = new Node(); node.onConfirm = () => { confirmation.count++; return confirmation.answer; }; return node; }, body: { append() {} }, hidden: false, activeElement: null },
+    document: { createElement: () => { const node = new Node(); dialogs.push(node); node.onConfirm = () => { confirmation.count++; return confirmation.answer; }; return node; }, body: { append() {} }, hidden: false, activeElement: null },
   };
   const previous = Object.fromEntries(Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
@@ -41,7 +52,7 @@ function page(fetcher: (url: string, options?: RequestInit) => Promise<Response>
   const change = (name: string, value: string) => root.handlers.get('change')!({ target: { name, value, type: 'text', dataset: {}, hasAttribute: () => false, closest: () => null } });
   const action = (op: string, index = 0) => { const button = { dataset: { op, index: String(index) }, closest: (selector: string) => selector === 'button' ? button : null }; root.handlers.get('click')!({ target: button }); };
   const tab = (settingsTab: string) => { const button = { dataset: { settingsTab }, closest: (selector: string) => selector === 'button' ? button : null }; root.handlers.get('click')!({ target: button }); };
-  return { root, settings, click, change, action, tab, restore, confirmation };
+  return { root, dialogs, settings, click, change, action, tab, restore, confirmation };
 }
 
 test('Xray设置：刷新前确认，取消不丢未保存修改，确认后换成最新修订', async () => {
@@ -147,6 +158,34 @@ test('出站测试发送页面草稿，就地显示结果且不保存或应用',
     view.action('outbound:test'); await settle(); assert.match(view.root.innerHTML, /fixture failure/);
     assert.equal(writes, 0);
   } finally { view.restore(); }
+});
+
+test('链式出站在列表测试、弹窗测试与保存时保留相同依赖，并保护上游出站', async () => {
+  for (const chain of [{ proxySettings: { tag: 'mid' } }, { streamSettings: { sockopt: { dialerProxy: 'mid' } } }]) {
+    const outbounds = [{ tag: 'end', protocol: 'freedom', settings: {}, ...chain }, { tag: 'mid', protocol: 'socks', settings: { servers: [{ address: 'proxy.example.test', port: 1080 }] } }];
+    const sent: unknown[] = [];
+    const view = page(async (url, options) => {
+      if (url.endsWith('/xray/outbound-test') || options?.method === 'PUT') {
+        sent.push(JSON.parse(JSON.parse(String(options?.body)).data.outbounds));
+        return Response.json({ latencyMs: 20, revision: 2, applied: true });
+      }
+      if (url.endsWith('/workspace')) return Response.json({ data: null });
+      return Response.json({ revision: 1, data: { ...defaultSettings(), outbounds: JSON.stringify(outbounds) } });
+    });
+    try {
+      view.settings.render(); await settle();
+      view.action('outbound:delete', 1); await settle();
+      assert.equal(view.confirmation.count, 0);
+      view.action('outbound:test'); await settle();
+      view.action('outbound:edit');
+      const dialog = view.dialogs[0], form = dialog.querySelector('form')!;
+      assert.match(dialog.innerHTML, /<textarea name="json"/);
+      form.querySelector('[data-outbound-test]')!.handlers.get('click')!({}); await settle();
+      form.handlers.get('submit')!({ preventDefault() {} });
+      view.click('xray-save'); await settle();
+      assert.deepEqual(sent, [outbounds, outbounds, outbounds]);
+    } finally { view.restore(); }
+  }
 });
 
 test('修改测试配置时取消在途请求，不显示迟到的旧结果', async () => {

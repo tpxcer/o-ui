@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"independent-panel/internal/traffic"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -261,5 +262,44 @@ func TestHumanBytesKeepsWholeNumbers(t *testing.T) {
 		if got := humanBytes(n); got != want {
 			t.Fatalf("%d: %q != %q", n, got, want)
 		}
+	}
+}
+
+func TestTelegramLiveStatusUsesUnblockedIPs(t *testing.T) {
+	now := time.Now()
+	draft := workspaceDraft{
+		Inbounds: []inboundDraft{{ID: "a", Enabled: true, Port: 8443}, {ID: "b", Enabled: true, Port: 9443}},
+		Clients:  []clientDraft{{ID: "shared", Enabled: true, InboundID: "a", InboundIDs: []string{"a", "b"}}, {ID: "idle", Enabled: true, InboundID: "a"}},
+	}
+	ledger := traffic.Empty()
+	ledger.LastOnline = map[string]time.Time{"idle": now, "shared": now.Add(-time.Hour)}
+	ip := "192.0.2.1"
+	online := map[string][]onlineIP{"shared": {{IP: ip}}}
+	ban := ipBan{IP: ip, Port: 8443, Protocol: "tcp", ClientID: "idle", Until: now.Add(-time.Minute)}
+	check := func(bans []ipBan, known bool) trafficSnapshot {
+		views := ipLimitClients(online, ipLimitRecord{Bans: bans}, ipLimitTargetsFromDraft(draft), known, now)
+		status := telegramSnapshots(draft, ledger, views, true, true, now)
+		if status["idle"].online || !status["idle"].recentTraffic || status["shared"].recentTraffic || onlineUnknown(status) {
+			t.Fatal("notification traffic and current IP status must be independent")
+		}
+		return status["shared"]
+	}
+	if !check([]ipBan{ban}, true).online || check([]ipBan{ban}, false).online {
+		t.Fatal("partial ban with another known endpoint should remain online")
+	}
+	second := ban
+	second.Port = 9443
+	if check([]ipBan{ban, second}, true).online {
+		t.Fatal("pending releases still block both endpoints")
+	}
+	expired := now.UnixMilli()
+	draft.Clients[0].ExpiresAt = &expired
+	if check(nil, true).online {
+		t.Fatal("expired account must not be online")
+	}
+	draft.Clients[0].ExpiresAt = nil
+	status := telegramSnapshots(draft, ledger, nil, true, true, now)
+	if !onlineUnknown(status) || !strings.Contains(clientDetail(draft.Clients[0], "a", status["shared"], "en"), "unavailable") {
+		t.Fatal("sampling failure must not be reported as offline")
 	}
 }

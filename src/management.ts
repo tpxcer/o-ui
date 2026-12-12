@@ -57,7 +57,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   };
   const serverNow = () => Date.now() + trafficClockOffset;
   type IPBan = { ip: string; until: string; manual?: boolean; permanent?: boolean; port?: number; protocol?: string };
-  type IPLimitView = { enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
+  type IPLimitView = { sampleState?: 'pending' | 'ready' | 'failed' | 'stale'; sampledAt?: string; enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
   let ipView: IPLimitView | null = null;
   let ipDialogRefresh: (() => void) | null = null, ipDialogClock: (() => void) | null = null;
   let ipDialogGeneration = 0;
@@ -385,6 +385,17 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       ipBans.some(ban => ban.port === endpoint.port && ban.protocol!.toLowerCase() === endpoint.protocol),
     );
   };
+  const ipSampleState = (now = serverNow()) => {
+    if (traffic && !traffic.collecting && !trafficError) return 'stopped';
+    if (ipError) return 'failed';
+    if (!ipView || ipAwaitingFresh) return 'pending';
+    if (ipView.sampleState && ipView.sampleState !== 'ready') return ipView.sampleState;
+    if (ipView.sampledAt) {
+      const age = now - Date.parse(ipView.sampledAt);
+      if (!Number.isFinite(age) || age < -5_000 || age > 30_000) return 'stale';
+    }
+    return 'ready';
+  };
   const activeOnlineIPs = (item: Client) => {
     const view = ipView?.clients[item.id];
     if (!view?.online?.length) return [];
@@ -397,8 +408,9 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     });
   };
   const ipSummaryText = (item: Client, now = serverNow()) => {
-    if (traffic !== null && !traffic.collecting && !trafficError) return `0 / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
-    if (!ipView || ipError || ipAwaitingFresh || !trafficFresh(now)) return `— / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
+    const sample = ipSampleState(now);
+    if (sample === 'stopped') return `0 / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
+    if (sample !== 'ready' || !trafficFresh(now)) return `— / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
     return `${activeOnlineIPs(item).length} / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
   };
   const ipBannedText = (item: Client) => {
@@ -436,18 +448,18 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         const ports = [...new Set(group.map(item => `${item.port ?? '—'}/${(item.protocol ?? 'tcp').toUpperCase()}`))].join(', ');
         return { ...latest, ports };
       });
-      const stopped = traffic !== null && !traffic.collecting && !trafficError;
-      const online = ipError || stopped || ipAwaitingFresh ? [] : activeOnlineIPs(client);
+      const sample = ipSampleState();
+      const online = sample === 'ready' ? activeOnlineIPs(client) : [];
       const key = JSON.stringify({
-        ready, failed, ipError, stopped, ipAwaitingFresh, selected,
+        ready, failed, ipError, sample, selected,
         rev: ipView?.revision ?? null, wsRev: ipView?.workspaceRevision ?? null, issue: ipView?.issue ?? '', enforced: ipView?.enforced ?? null,
         online: online.map(o => [o.ip, o.lastSeen]),
         banned: banned.map(b => [b.ip, b.until, b.permanent ?? false, b.manual ?? false]),
       });
-      return { banned, online, key };
+      return { banned, online, key, sample };
     };
     const render = () => {
-      let { banned, online, key } = dialogSnapshot();
+      let { banned, online, key, sample } = dialogSnapshot();
       if (selected && !online.some(item => item.ip === selected) && !banned.some(item => item.ip === selected)) {
         selected = '';
         selectionView = null;
@@ -457,6 +469,11 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       const list = (items: string[], empty: string) => items.length ? `<ul class="ip-list">${items.join('')}</ul>` : `<p class="form-hint ip-empty">${empty}</p>`;
       const row = (ip: string, tone: string, status: string, detail: string) => `<li class="ip-card ip-${tone}${selected === ip ? ' is-selected' : ''}"><div class="ip-card-heading"><button type="button" class="ip-address" data-ip="${esc(ip)}" aria-expanded="${selected === ip}" aria-controls="ip-action-panel" ${busy || !ready ? 'disabled' : ''}><code>${esc(ip)}</code><span class="ip-manage-label">${t('管理', 'Manage')}</span></button><span class="ip-badge">${status}</span></div><div class="ip-detail">${detail}</div></li>`;
       const deadline = (item: IPBan, label: string) => item.permanent ? `<strong>${t('永久封禁 · 需手动解封', 'Permanent ban · manual unban required')}</strong>` : `<span data-ip-until="${esc(item.until)}">${remaining(item.until)}</span><span>${label}${time(item.until)}</span>`;
+      const unavailable = sample === 'failed' || sample === 'stale';
+      const emptyOnline = unavailable ? t('在线 IP 采集异常，请稍后刷新。', 'Online IP data unavailable. Refresh shortly.')
+        : sample === 'pending' ? t('等待采集在线 IP。', 'Waiting for online IP data.')
+        : sample === 'stopped' ? t('核心已停止。', 'Core stopped.')
+        : t('当前没有未封禁的在线 IP。', 'No unblocked IP is online.');
       const selectedBan = banned.find(item => item.ip === selected);
       const changedWorkspace = reloadRequired || ready && ipView?.workspaceRevision !== revision;
       const disabled = busy || !ready || !ipView?.enforced || changedWorkspace;
@@ -468,7 +485,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         ${changedWorkspace ? `<p class="form-error">${t('客户端配置已变化，请关闭弹窗并重新读取列表后操作。', 'Client settings changed; close this dialog and reload the list before acting.')}</p>` : ''}
         ${ipError && !failed ? `<p class="form-error">${t('在线 IP 状态读取失败，当前显示可能已过期，请点击刷新状态重试。', 'Failed to read online IP status; the view may be stale. Click Refresh status to retry.')}</p>` : ''}
         ${ipView?.issue ? `<p class="form-error">${esc(ipView.issue)}</p>` : ipView && !ipView.enforced ? `<p class="form-error">${t('防火墙助手不可用，请更新安装后重试。', 'The firewall helper is unavailable; update the installation and retry.')}</p>` : ''}
-        <h3>${t('在线', 'Online')} <small>${online.length}</small></h3>${list(online.map(item => row(item.ip, 'online', t('在线', 'Online'), `<span>${validTime(item.lastSeen) ? `${t('最近新连接 ', 'Last new connection ')}${time(item.lastSeen)}` : t('最近新连接 未知', 'Last new connection unknown')}</span>`)), t('当前没有未封禁的在线 IP。', 'No unblocked IP is online.'))}
+        <h3>${t('在线', 'Online')} <small>${unavailable || sample === 'pending' ? '—' : online.length}</small></h3>${list(online.map(item => row(item.ip, 'online', t('在线', 'Online'), `<span>${validTime(item.lastSeen) ? `${t('最近新连接 ', 'Last new connection ')}${time(item.lastSeen)}` : t('最近新连接 未知', 'Last new connection unknown')}</span>`)), emptyOnline)}
         <h3>${t('已封禁', 'Banned')} <small>${banned.length}</small></h3>${list(banned.map(item => row(item.ip, item.permanent || Date.parse(item.until) > now() ? 'banned' : 'pending', item.permanent || Date.parse(item.until) > now() ? t('已封禁', 'Banned') : t('待解封', 'Unban pending'), `<span>${item.manual ? t('手动封禁', 'Manual ban') : t('超限自动封禁', 'Automatic limit ban')} · ${esc(item.ports)}</span>${deadline(item, t('解封时间 ', 'Unban at '))}`)), t('没有被封禁的 IP。', 'No IP is banned.'))}
         ${selected ? `<section id="ip-action-panel" class="ip-action-panel" aria-label="${t('IP 操作', 'IP actions')}"><div class="ip-action-heading"><strong><code>${esc(selected)}</code></strong></div><p class="form-hint">${esc(scope)}</p><label class="form-field">${t('封禁时长（从确认时开始）', 'Ban duration (from confirmation)')}<select data-ip-duration ${disabled ? 'disabled' : ''}>${durations.map(([value, label]) => `<option value="${value}" ${String(value) === minutes ? 'selected' : ''}>${label}</option>`).join('')}</select></label><div class="ip-action-buttons"><button type="button" class="secondary-button" data-ip-cancel ${busy ? 'disabled' : ''}>${t('取消选择', 'Cancel selection')}</button><button type="button" class="danger-button" data-ip-ban ${disabled ? 'disabled' : ''}>${selectedBan ? t('更新封禁时长', 'Update ban duration') : t('确认封禁', 'Confirm ban')}</button>${selectedBan ? `<button type="button" class="primary-button" data-ip-unban ${disabled ? 'disabled' : ''}>${t('确认解封', 'Confirm unban')}</button>` : ''}</div>${selectedBan ? `<p class="form-hint">${t('手动解封会取消封禁，恢复正常状态；仍超过 IP 上限时会再次自动封禁。', 'Manual unban removes the ban and restores normal status; exceeding the IP limit may trigger another automatic ban.')}</p>` : ''}</section>` : ''}
         <p class="${failed ? 'form-error' : 'form-hint'}" role="status">${esc(message)}</p></div><footer><button type="button" class="secondary-button" data-ip-refresh ${busy ? 'disabled' : ''}>${t('刷新状态', 'Refresh status')}</button><button type="button" class="secondary-button" data-close>${t('关闭', 'Close')}</button><button type="button" class="primary-button" data-ip-save ${busy || !ready || changedWorkspace ? 'disabled' : ''}>${t('保存上限', 'Save limit')}</button></footer></form>`;
@@ -573,8 +590,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     async function change(action: 'ban' | 'unban'): Promise<void> {
       if (busy || !ready || !selected || !selectionView || !ipView?.enforced || reloadRequired || ipView.workspaceRevision !== revision) return;
       const bannedEntry = ipView?.clients[client.id]?.banned?.some(item => item.ip === selected);
-      const stopped = traffic !== null && !traffic.collecting && !trafficError;
-      if (action === 'ban' && !bannedEntry && (ipError || ipAwaitingFresh || stopped || !activeOnlineIPs(client).some(item => item.ip === selected))) return;
+      if (action === 'ban' && !bannedEntry && (ipSampleState() !== 'ready' || !activeOnlineIPs(client).some(item => item.ip === selected))) return;
       const request = { clientId: client.id, ip: selected, minutes: Number(minutes), confirm: true, revision: selectionView.revision, workspaceRevision: revision };
       busy = true; failed = false; message = t('正在执行…', 'Applying…'); render();
       const writeGen = ++ipWriteGen, readBefore = ++ipReadGen;
@@ -710,14 +726,25 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   const isOnline = (item: Client) => {
     const now = serverNow();
     return trafficFresh(now)
-      && !!ipView && !ipError && !ipAwaitingFresh
+      && ipSampleState(now) === 'ready'
       && clientStatus(viewClient(item), clientInbounds(state, item), now) === t('可用', 'Available')
       && activeOnlineIPs(item).length > 0;
   };
-  // 入站状态点：停用灰色，启用绿色；有关联客户端在线时加心跳动画。
+  // 核心按客户端统计在线 IP。多入站无法唯一归属时只提示关联客户端在线。
   const inboundDot = (item: Inbound) => {
-    const online = item.enabled && state.clients.some(client => clientInboundIds(client).includes(item.id) && isOnline(client));
-    const text = !item.enabled ? t('已停用', 'Disabled') : online ? t('已启用，有客户端在线', 'Enabled, clients online') : t('已启用', 'Enabled');
+    let shared = false;
+    const online = item.enabled && state.clients.some(client => {
+      if (!clientInboundIds(client).includes(item.id) || !isOnline(client)) return false;
+      const endpoints = ipView?.clients[client.id]?.endpoints;
+      if (endpoints) {
+        if (!endpoints.some(ep => ep.port === item.port && ep.protocol === (item.preset === 'hy2' ? 'udp' : 'tcp'))) return false;
+        if (endpoints.length === 1) return true;
+      } else if (ipView?.endpointsKnown !== false && clientInbounds(state, client).filter(inbound => inbound.enabled).length === 1) return true;
+      shared = true;
+      return false;
+    });
+    const text = !item.enabled ? t('已停用', 'Disabled') : online ? t('已启用，有客户端在线', 'Enabled, clients online')
+      : shared ? t('关联客户端在线，实际接入的入站未知', 'A linked client is online. The active inbound is unknown.') : t('已启用', 'Enabled');
     return `<span class="inbound-dot ${!item.enabled ? 'is-off' : online ? 'is-online' : 'is-on'}" data-inbound-dot="${esc(item.id)}" role="img" title="${text}" aria-label="${text}"></span>`;
   };
   const trafficCell = (item: Client) => {
@@ -730,8 +757,13 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   // 实时速度只在在线时跟在“在线”标记下面，流量列只放用量与额度，行高更整齐。
   const lastOnlineCell = (item: Client) => {
     const at = traffic?.lastOnline?.[item.id], now = serverNow();
-    const sampleAge = traffic?.sampledAt ? now - Date.parse(traffic.sampledAt) : NaN;
-    const rate = persistent && traffic?.collecting && !trafficError && Number.isFinite(sampleAge) && sampleAge >= -5_000 && sampleAge <= 10_000 ? speeds[item.id] : undefined;
+    const sample = ipSampleState(now);
+    if (persistent && sample === 'stopped') return `<span class="status-badge is-muted">${t('核心已停止', 'Core stopped')}</span>`;
+    if (persistent && (trafficError || sample === 'failed' || sample === 'stale' || (traffic?.collecting && traffic.sampledAt && !trafficFresh(now)))) {
+      return `<span class="status-badge is-warn">${t('采集异常', 'Data unavailable')}</span>`;
+    }
+    if (persistent && sample === 'pending') return `<span class="status-badge is-muted">${t('等待采集', 'Waiting for data')}</span>`;
+    const rate = speeds[item.id];
     if (isOnline(item)) return `<span class="status-badge is-online"><b></b>${t('在线', 'Online')}</span>${trafficSpeedVisible(true, rate) ? `<small class="table-secondary speed-pair"><span class="speed-up" title="${t('上传', 'Upload')}">↑ ${formatBytes(rate!.up)}/s</span><span class="speed-down" title="${t('下载', 'Download')}">↓ ${formatBytes(rate!.down)}/s</span></small>` : ''}`;
     const parsedAt = at ? Date.parse(at) : NaN;
     return Number.isFinite(parsedAt) ? `<span class="date-value" title="${esc(new Date(parsedAt).toLocaleString(locale))}">${t(`${relativeTime(parsedAt, now)}上线过`, `Last online ${relativeTime(parsedAt, now)}`)}</span>` : `<span class="date-value muted-text">${persistent ? t('从未上线', 'Never online') : '—'}</span>`;
@@ -1163,7 +1195,13 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   }
   if (persistent) {
     window.setInterval(() => { void refreshTraffic(); }, 5000);
-    window.setInterval(() => { if (!root.hidden && !document.hidden) { updateApplicationStatus(); ipDialogClock?.(); } }, 1000);
+    let lastFreshness = '';
+    window.setInterval(() => {
+      if (root.hidden || document.hidden) return;
+      updateApplicationStatus(); ipDialogClock?.();
+      const freshness = ipSampleState() + String(trafficFresh());
+      if (lastFreshness !== freshness) { lastFreshness = freshness; ipDialogRefresh?.(); patchClientView(); }
+    }, 1000);
   }
   return {
     render(next) { if (page !== next) { search = ''; filter = 'all'; selected.clear(); if (next === 'inbounds') inboundFilter = ''; if (next === 'clients') { lastSubSyncAt = 0; lastNotifySyncAt = 0; } } page = next; renderList(); if (next === 'clients') void refreshChains(); if (!loaded) void load(); if (persistent) void refreshTraffic(); },

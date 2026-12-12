@@ -57,15 +57,17 @@ type ipLimitRecord struct {
 type trackedIP struct{ first, lastOnline time.Time }
 
 type ipLimiter struct {
-	opMu       sync.Mutex   // 串行化采样封禁与手动封禁/解封，不阻塞只读状态查询
-	mu         sync.RWMutex // 仅保护内存快照 online、onlineGen 与 issue，严禁跨外部命令或数据库I/O持有
-	tracked    map[string]map[string]trackedIP
-	online     map[string][]onlineIP
-	onlineGen  engineGen
-	notified   map[string]time.Time
-	synced     bool
-	reasserted time.Time
-	issue      string
+	opMu         sync.Mutex   // 串行化采样封禁与手动封禁/解封，不阻塞只读状态查询
+	mu           sync.RWMutex // 仅保护内存快照和采样状态，严禁跨外部命令或数据库I/O持有
+	tracked      map[string]map[string]trackedIP
+	online       map[string][]onlineIP
+	onlineGen    engineGen
+	sampledAt    time.Time
+	sampleFailed bool
+	notified     map[string]time.Time
+	synced       bool
+	reasserted   time.Time
+	issue        string
 }
 
 func newIPLimiter() *ipLimiter {
@@ -84,17 +86,36 @@ func (l *ipLimiter) issueText() string {
 	return l.issue
 }
 
-func (l *ipLimiter) snapshotFor(current engineGen) (map[string][]onlineIP, string) {
+// 采样状态与防火墙助手独立。记录的是本代最后一次成功采样时间，不是接口请求时间。
+type ipSample struct {
+	online       map[string][]onlineIP
+	state, issue string
+	sampledAt    time.Time
+}
+
+func (l *ipLimiter) snapshotFor(current engineGen, now time.Time) ipSample {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	sample := ipSample{state: "pending", issue: l.issue}
 	if !l.onlineGen.same(current) {
-		return map[string][]onlineIP{}, l.issue
+		return sample
 	}
-	copied := make(map[string][]onlineIP, len(l.online))
-	for id, ips := range l.online {
-		copied[id] = append([]onlineIP(nil), ips...)
+	sample.sampledAt = l.sampledAt
+	switch {
+	case l.sampleFailed:
+		sample.state = "failed"
+	case l.sampledAt.IsZero():
+		return sample
+	case now.Sub(l.sampledAt) > 3*ipLimitInterval || now.Sub(l.sampledAt) < -5*time.Second:
+		sample.state = "stale"
+	default:
+		sample.state = "ready"
+		sample.online = make(map[string][]onlineIP, len(l.online))
+		for id, ips := range l.online {
+			sample.online[id] = append([]onlineIP(nil), ips...)
+		}
 	}
-	return copied, l.issue
+	return sample
 }
 
 // 调用root防火墙助手的ban/unban/flush；测试中替换。
@@ -587,6 +608,11 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	nextOnline := map[string][]onlineIP{}
 	keepPrevOnline := false
 	online, err := sampleOnlineIPs(ctx, rt)
+	sampledAt := time.Now()
+	sampleFailed := err != nil || online == nil && beforeGen.running
+	if sampleFailed {
+		online = nil
+	}
 	note(err)
 	if !beforeGen.same(rt.currentEngineGen()) {
 		// 采样期间核心发生了切换、同文件重启或启停，丢弃跨代次采样，留待下一周期按新代次判定。
@@ -854,6 +880,13 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	}
 	l.mu.Lock()
 	if !keepPrevOnline {
+		if !l.onlineGen.same(beforeGen) {
+			l.sampledAt = time.Time{}
+		}
+		if online != nil {
+			l.sampledAt = sampledAt
+		}
+		l.sampleFailed = sampleFailed
 		l.online = nextOnline
 		l.onlineGen = beforeGen
 	}
@@ -914,7 +947,42 @@ type ipLimitClientView struct {
 	Endpoints *[]ipLimitEndpointView `json:"endpoints,omitempty"`
 }
 
-func buildIPLimitViewPayload(online map[string][]onlineIP, issue string, record ipLimitRecord, revision, workspaceRevision int64, targets map[string]ipLimitTarget, endpointsKnown bool, enforced bool, now time.Time) map[string]any {
+// 与网页共用生效端口和共享封禁记录。到期但尚未撤下的规则仍按封禁处理。
+func (v *ipLimitClientView) hasActiveIP() bool {
+	if v == nil {
+		return false
+	}
+	for _, item := range v.Online {
+		covered := map[ipLimitEndpointView]bool{}
+		unknown := false
+		for _, ban := range v.Banned {
+			if ban.IP != item.IP {
+				continue
+			}
+			if ban.Port == 0 || ban.Protocol == "" {
+				unknown = true
+				break
+			}
+			covered[ipLimitEndpointView{Port: ban.Port, Protocol: strings.ToLower(ban.Protocol)}] = true
+		}
+		if unknown {
+			continue
+		}
+		if len(covered) == 0 {
+			return true
+		}
+		if v.Endpoints != nil {
+			for _, endpoint := range *v.Endpoints {
+				if !covered[endpoint] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func ipLimitClients(online map[string][]onlineIP, record ipLimitRecord, targets map[string]ipLimitTarget, endpointsKnown bool, now time.Time) map[string]*ipLimitClientView {
 	clients := map[string]*ipLimitClientView{}
 	get := func(id string) *ipLimitClientView {
 		if clients[id] == nil {
@@ -944,7 +1012,16 @@ func buildIPLimitViewPayload(online map[string][]onlineIP, issue string, record 
 			entry.Endpoints = &endpoints
 		}
 	}
-	return map[string]any{"enforced": enforced, "issue": issue, "clients": clients, "endpointsKnown": endpointsKnown, "revision": revision, "workspaceRevision": workspaceRevision, "serverTime": now}
+	return clients
+}
+
+func buildIPLimitViewPayload(sample ipSample, record ipLimitRecord, revision, workspaceRevision int64, targets map[string]ipLimitTarget, endpointsKnown bool, enforced bool, now time.Time) map[string]any {
+	clients := ipLimitClients(sample.online, record, targets, endpointsKnown, now)
+	result := map[string]any{"enforced": enforced, "issue": sample.issue, "clients": clients, "endpointsKnown": endpointsKnown, "revision": revision, "workspaceRevision": workspaceRevision, "serverTime": now, "sampleState": sample.state}
+	if !sample.sampledAt.IsZero() {
+		result["sampledAt"] = sample.sampledAt
+	}
+	return result
 }
 
 func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
@@ -957,17 +1034,18 @@ func registerIPLimit(mux *http.ServeMux, rt *Runtime) {
 		if err != nil {
 			return nil, err
 		}
-		online, issue := rt.iplimit.snapshotFor(rt.currentEngineGen())
-		targets, _, targetsOK := rt.activeIPLimitTargets(workspace)
+		targets, gen, targetsOK := rt.activeIPLimitTargets(workspace)
+		now := time.Now()
+		sample := rt.iplimit.snapshotFor(gen, now)
 		endpointsKnown := targetsOK
 		if !targetsOK {
 			targets = ipLimitTargets(workspace.Data)
 		}
 		helperErr := ipLimitHelperReady()
-		if helperErr != nil && issue == "" {
-			issue = helperErr.Error()
+		if helperErr != nil && sample.issue == "" {
+			sample.issue = helperErr.Error()
 		}
-		return buildIPLimitViewPayload(online, issue, record, revision, workspace.Revision, targets, endpointsKnown, helperErr == nil, time.Now()), nil
+		return buildIPLimitViewPayload(sample, record, revision, workspace.Revision, targets, endpointsKnown, helperErr == nil, now), nil
 	}
 	mux.HandleFunc("GET /api/runtime/iplimit", func(w http.ResponseWriter, r *http.Request) {
 		if rt == nil {
@@ -1076,8 +1154,8 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 			bans = append(bans, item)
 		}
 	}
-	onlineSnap, _ := l.snapshotFor(rt.currentEngineGen())
-	for _, item := range onlineSnap[request.ClientID] {
+	sample := l.snapshotFor(rt.currentEngineGen(), now)
+	for _, item := range sample.online[request.ClientID] {
 		if item.IP == request.IP {
 			known = true
 		}

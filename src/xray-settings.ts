@@ -335,15 +335,22 @@ export function initXraySettings(root: HTMLElement, icons: () => void, persisten
   }
   function outboundDialog(index: number | null): void {
     const p = parts(); if (!p) return;
+    const oldTag = index === null ? '' : String(p.outbounds[index].tag);
+    const saveOutbound = (outbound: Json) => {
+      if (typeof outbound.tag !== 'string' || !outbound.tag.trim()) throw new Error(t('请填写出站标识。', 'Enter an outbound tag.'));
+      const current = parts()!;
+      if (current.outbounds.some((item, i) => i !== index && item.tag === outbound.tag)) throw new Error(t('出站标识重复。', 'Duplicate outbound tag.'));
+      if (index !== null && oldTag !== outbound.tag && referenced(current, oldTag)) throw new Error(t('该出站正被路由、负载均衡或其他出站使用，不能改名。', 'This outbound is used by routing, a balancer or another outbound and cannot be renamed.'));
+      change(now => ({ ...now, outbounds: index === null ? [...now.outbounds, outbound] : now.outbounds.map((item, i) => i === index ? outbound : item) }));
+    };
     const initial = index === null ? { ...emptyOutbound(), tag: `proxy-${p.outbounds.length + 1}` } : outboundForm(p.outbounds[index]);
     if (!initial) {
-      jsonDialog(t('编辑出站', 'Edit outbound'), p.outbounds[index!], next => change(current => ({ ...current, outbounds: current.outbounds.map((item, i) => i === index ? next : item) })));
+      jsonDialog(t('编辑出站', 'Edit outbound'), p.outbounds[index!], saveOutbound);
       wireOutboundTest(() => { try { return JSON.parse(value(dialog.querySelector('form')!, 'json')); } catch { throw new Error(t('JSON 格式无效。', 'Invalid JSON.')); } }, index);
       return;
     }
     let form = initial;
     let resetTest = () => {};
-    const oldTag = index === null ? '' : String(p.outbounds[index].tag);
     const refresh = (element: HTMLFormElement) => { resetTest(); form = readOutbound(element, form); element.querySelector('.edit-body')!.innerHTML = `${outboundFields(form)}<p class="form-error" role="alert" hidden></p>`; wireImport(element); };
     const wireImport = (element: HTMLFormElement) => element.querySelector('[data-import]')?.addEventListener('click', () => {
       const message = element.querySelector<HTMLElement>('.form-error')!;
@@ -351,11 +358,7 @@ export function initXraySettings(root: HTMLElement, icons: () => void, persisten
       catch (reason) { message.textContent = (reason as Error).message; message.hidden = false; }
     });
     openDialog(index === null ? t('添加出站', 'Add outbound') : t('编辑出站', 'Edit outbound'), outboundFields(form), element => {
-      const outbound = outboundFromForm(readOutbound(element, form));
-      const current = parts()!;
-      if (current.outbounds.some((item, i) => i !== index && item.tag === outbound.tag)) throw new Error(t('出站标识重复。', 'Duplicate outbound tag.'));
-      if (index !== null && oldTag !== outbound.tag && referenced(current, oldTag)) throw new Error(t('该出站正被路由或负载均衡使用，不能改名。', 'This outbound is used by routing or balancers and cannot be renamed.'));
-      change(now => ({ ...now, outbounds: index === null ? [...now.outbounds, outbound] : now.outbounds.map((item, i) => i === index ? outbound : item) }));
+      saveOutbound(outboundFromForm(readOutbound(element, form)));
     }, element => { const before = `${form.protocol}|${form.network}|${form.security}`; form = readOutbound(element, form); if (`${form.protocol}|${form.network}|${form.security}` !== before) refresh(element); });
     resetTest = wireOutboundTest(() => outboundFromForm(readOutbound(dialog.querySelector('form')!, form)), index);
     wireImport(dialog.querySelector('form')!);
@@ -405,7 +408,10 @@ export function initXraySettings(root: HTMLElement, icons: () => void, persisten
     try { view = await api<WarpView>('xray/warp'); message = ''; } catch (reason) { failure = (reason as Error).message; message = ''; }
     busy = false; if (dialog.open) render();
   }
-  const referenced = (p: Parts, tag: string) => p.rules.some(rule => rule.outboundTag === tag) || p.balancers.some(item => balancerForm(item).fallbackTag === tag || balancerForm(item).selector.some(prefix => tag.startsWith(prefix)));
+  const referenced = (p: Parts, tag: string) => p.rules.some(rule => rule.outboundTag === tag)
+    || p.balancers.some(item => balancerForm(item).fallbackTag === tag || balancerForm(item).selector.some(prefix => tag.startsWith(prefix)))
+    || p.outbounds.some(item => (item.proxySettings as Json | undefined)?.tag === tag
+      || ((item.streamSettings as Json | undefined)?.sockopt as Json | undefined)?.dialerProxy === tag);
 
   function balancerDialog(index: number | null): void {
     const p = parts(); if (!p) return;
@@ -458,7 +464,7 @@ export function initXraySettings(root: HTMLElement, icons: () => void, persisten
     if (action === 'delete') {
       if (kind === 'outbound') {
         if (p.outbounds.length === 1) { error = t('至少保留一个出站。', 'Keep at least one outbound.'); paint(); return; }
-        if (referenced(p, String(p.outbounds[index].tag))) { error = t('该出站正被路由或负载均衡使用，请先修改它们。', 'This outbound is used by routing or balancers; change them first.'); paint(); return; }
+        if (referenced(p, String(p.outbounds[index].tag))) { error = t('该出站正被路由、负载均衡或其他出站使用，请先修改它们。', 'This outbound is used by routing, a balancer or another outbound; change them first.'); paint(); return; }
       }
       if (kind === 'balancer' && p.rules.some(rule => rule.balancerTag === p.balancers[index].tag)) { error = t('该负载均衡正被路由使用，请先修改路由。', 'This balancer is used by routing; change the rules first.'); paint(); return; }
       if (kind === 'dns' && (Array.isArray(p.dns.servers) ? p.dns.servers.length : 0) <= 1) { error = t('至少保留一个 DNS 服务器。', 'Keep at least one DNS server.'); paint(); return; }
