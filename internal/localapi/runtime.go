@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"independent-panel/internal/i18n"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -151,9 +152,7 @@ func NewRuntime(manager *core.Manager, state *store.Store, root string, panelTLS
 }
 
 func (rt *Runtime) Close() error {
-	rt.metrics.Close()
-	rt.plan.close()
-	rt.monitor.Close()
+	// 先结束周期采样，避免等待套餐结算期间又触发保护停机。最后一次采集由 stop 完成。
 	rt.cancel()
 	<-rt.done
 	rt.probeMu.Lock()
@@ -162,8 +161,18 @@ func (rt *Runtime) Close() error {
 	defer rt.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
+	// 补写首次保存失败的标记，或记录上次采样后发生的异常退出。保留明确的停止决定。
+	status := rt.engine.Status()
+	if status.UnexpectedExit || (status.Running && rt.autoResume.revision == 0) {
+		if err := rt.setAutoResume(ctx, status.Running); err != nil {
+			log.Print("xray.autoresume: shutdown_save_failed")
+		}
+	}
 	_ = rt.stop(ctx)
 	err := rt.engine.Close()
+	rt.metrics.Close()
+	rt.plan.close()
+	rt.monitor.Close()
 	// 统计套接字目录按面板进程创建，核心停止后一并删除，避免每次重启遗留/tmp/ixp-*。
 	if dir := filepath.Dir(rt.statsSocket); rt.statsSocket != "" && strings.HasPrefix(dir, "/tmp/ixp-") {
 		_ = os.RemoveAll(dir)
@@ -540,7 +549,8 @@ func registerRuntime(mux *http.ServeMux, rt *Runtime) {
 					respond(w, 500, map[string]string{"error": err.Error()})
 					return
 				}
-				if err := rt.setAutoResume(r.Context(), false); err != nil {
+				// 核心已经停止，断开请求或面板升级不能取消这次状态保存。
+				if err := rt.setAutoResume(context.WithoutCancel(r.Context()), false); err != nil {
 					respond(w, 500, map[string]string{"error": i18n.T("核心已停止，但自动恢复标记清除失败；面板重启时可能自动恢复，请重试停止", "Core stopped, but clearing the auto-resume mark failed; it may auto-resume when o-ui restarts, try stopping again")})
 					return
 				}
