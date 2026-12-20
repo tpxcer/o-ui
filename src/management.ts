@@ -56,8 +56,8 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     if (Number.isFinite(parsed)) trafficClockOffset = parsed - Date.now();
   };
   const serverNow = () => Date.now() + trafficClockOffset;
-  type IPBan = { ip: string; until: string; manual?: boolean; permanent?: boolean; port?: number; protocol?: string };
-  type IPLimitView = { sampleState?: 'pending' | 'ready' | 'failed' | 'stale'; sampledAt?: string; enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
+  type IPBan = { clientId: string; ip: string; until: string; manual?: boolean; permanent?: boolean; port?: number; protocol?: string };
+  type IPLimitView = { sampleState?: 'pending' | 'ready' | 'failed' | 'stale'; sampledAt?: string; enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { limit?: number; online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
   let ipView: IPLimitView | null = null;
   let ipDialogRefresh: (() => void) | null = null, ipDialogClock: (() => void) | null = null;
   let ipDialogGeneration = 0;
@@ -407,15 +407,23 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       return true;
     });
   };
-  const ipSummaryText = (item: Client, now = serverNow()) => {
+  const ipSummary = (item: Client, now = serverNow()) => {
     const sample = ipSampleState(now);
-    if (sample === 'stopped') return `0 / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
-    if (sample !== 'ready' || !trafficFresh(now)) return `— / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
-    return `${activeOnlineIPs(item).length} / ${item.ipLimit || '∞'} ${t('在线 IP', 'online IPs')}`;
-  };
-  const ipBannedText = (item: Client) => {
-    const banned = new Set((ipView?.clients[item.id]?.banned ?? []).map(ban => ban.ip)).size;
-    return banned ? `${t('已封禁 ', 'Banned ')}${banned}` : '';
+    const view = ipView?.clients[item.id];
+    const ready = sample === 'ready' && trafficFresh(now);
+    const count = ready ? activeOnlineIPs(item).length : sample === 'stopped' ? 0 : null;
+    const limit = ready ? view?.limit ?? item.ipLimit : item.ipLimit;
+    const limited = ready && ipView?.endpointsKnown !== false && limit > 0;
+    const over = limited && count !== null && count > limit;
+    const bans = view?.banned ?? [];
+    const banned = new Set(bans.map(ban => ban.ip)).size;
+    // 共享端口的其他客户端也看得到封禁，只有本人的有效自动封禁才标为超限。
+    const automatic = limited ? new Set(bans.filter(ban => ban.clientId === item.id && !ban.manual && Date.parse(ban.until) > now).map(ban => ban.ip)).size : 0;
+    let bannedText = banned ? `${t('已封禁 ', 'Banned ')}${banned}` : '';
+    if (automatic) bannedText = automatic === banned
+      ? t(`超限已封禁 ${automatic}`, `Banned for IP limit: ${automatic}`)
+      : bannedText + t(`（超限 ${automatic}）`, ` (${automatic} for IP limit)`);
+    return { text: `${count ?? '—'} / ${limit || '∞'} ${t('在线 IP', 'online IPs')}`, className: over ? 'text-button is-over-limit' : 'text-button', bannedText };
   };
   // 同一入站端口的封禁在共享客户端间可见，操作前明确范围与时长。
   async function ipDialog(client: Client): Promise<void> {
@@ -718,8 +726,8 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   }
   const ipCell = (item: Client) => {
     if (!persistent) return item.ipLimit ? `${item.ipLimit} ${t('个 IP', 'IPs')}` : t('IP 不限', 'Unlimited IPs');
-    const bannedText = ipBannedText(item);
-    return `<button class="text-button" data-op="iplimit" data-id="${esc(item.id)}">${ipSummaryText(item)}</button>${bannedText ? `<small class="table-secondary danger-text" data-ip-banned>${bannedText}</small>` : ''}`;
+    const { text, className, bannedText } = ipSummary(item);
+    return `<button class="${className}" data-op="iplimit" data-id="${esc(item.id)}">${text}</button>${bannedText ? `<small class="table-secondary danger-text" data-ip-banned>${bannedText}</small>` : ''}`;
   };
   const rowActions = (item: Client | Inbound, type: 'inbound' | 'client') => `<div class="row-actions">${type === 'client' && persistent ? `<button class="icon-button" data-op="connection" data-id="${esc(item.id)}" aria-label="${t('连接信息', 'Connection info')} ${esc(item.name)}" title="${t('连接信息', 'Connection info')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('qr-code')}</button>` : ''}<button class="icon-button" data-op="edit-${type}" data-id="${esc(item.id)}" aria-label="${type === 'inbound' ? t('编辑入站', 'Edit inbound') : t('编辑客户端', 'Edit client')} ${esc(item.name)}" title="${t('编辑', 'Edit')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('pencil')}</button>${type === 'inbound' ? `<button class="icon-button power-toggle${item.enabled ? ' is-on' : ''}" data-op="toggle-${type}" data-id="${esc(item.id)}" aria-pressed="${item.enabled}" aria-label="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')} ${esc(item.name)}" title="${item.enabled ? t('停用', 'Disable') : t('启用', 'Enable')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('power')}</button>` : ''}<button class="icon-button danger-icon" data-op="delete-${type}" data-id="${esc(item.id)}" aria-label="${type === 'inbound' ? t('删除入站', 'Delete inbound') : t('删除客户端', 'Delete client')} ${esc(item.name)}" title="${t('删除', 'Delete')}" ${loading || reloadRequired ? 'disabled' : ''}>${icon('trash-2')}</button></div>`;
   // 在线判定与活跃在线 IP 同源：客户端可用、核心采集中且采样新鲜、IP 状态读取正常、非重启等待期且存在至少 1 个未封禁在线 IP。
@@ -1082,10 +1090,10 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
             const ipButton = ipTarget.querySelector<HTMLElement>('[data-op="iplimit"]');
             const subEl = ipTarget.querySelector<HTMLElement>('[data-ip-sub]');
             if (ipButton && subEl) {
-              const summary = ipSummaryText(item, now);
-              if (ipButton.textContent !== summary) ipButton.textContent = summary;
+              const { text, className, bannedText } = ipSummary(item, now);
+              if (ipButton.textContent !== text) ipButton.textContent = text;
+              if (ipButton.className !== className) ipButton.className = className;
               if (subEl.textContent !== subscriptionLabel(item)) subEl.textContent = subscriptionLabel(item);
-              const bannedText = ipBannedText(item);
               const existingBanned = ipTarget.querySelector<HTMLElement>('[data-ip-banned]');
               if (bannedText) {
                 if (existingBanned) {

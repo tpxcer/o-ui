@@ -210,7 +210,7 @@ func TestSupervisorCrashAndUnexpectedStatus(t *testing.T) {
 	}
 	waitClosed(t, readFixtureAddress(t, c.File))
 	s := e.Status()
-	if s.Running || !s.UnexpectedExit || s.ExitedAt == nil {
+	if s.Running || !s.UnexpectedExit || s.ExitedAt == nil || s.Exit == nil || !s.Exit.Supervisor || s.Exit.Signal != int(syscall.SIGKILL) {
 		t.Fatal(s)
 	}
 	if _, running := e.Current(); running {

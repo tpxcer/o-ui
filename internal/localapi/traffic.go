@@ -173,7 +173,7 @@ func (rt *Runtime) checkpoint(ctx context.Context, c engine.Candidate, started t
 func (rt *Runtime) checkpointCurrent(ctx context.Context) error {
 	c, running := rt.engine.Current()
 	if !running {
-		if rt.engine.Status().UnexpectedExit {
+		if rt.observeExit(rt.engine.Status()) {
 			rt.issue = i18n.T("自有核心异常退出，未自动重启；已存累计保留，未采集尾流未知，请检查后重新预检并应用", "The core exited unexpectedly and was not restarted; saved totals kept, unmeasured traffic unknown, check and run preflight and apply again")
 		}
 		return nil
@@ -208,6 +208,7 @@ func (rt *Runtime) stop(ctx context.Context) error {
 		rt.issue = i18n.T("核心已停止，但最后流量采集失败；已存累计保留，未采集尾流未知", "Core stopped but the final traffic sample failed; saved totals kept, unmeasured traffic unknown")
 	}
 	if stopErr == nil {
+		rt.check = listenerCheck{State: "stopped"}
 		if saveErr := rt.markStopped(context.Background(), err != nil || unexpected); saveErr != nil {
 			rt.issue = i18n.T("核心已停止，但停止状态保存失败；累计保留，未采集尾流未知", "Core stopped but saving the stopped state failed; totals kept, unmeasured traffic unknown")
 		}
@@ -234,7 +235,38 @@ func (rt *Runtime) markStopped(ctx context.Context, incomplete bool) error {
 	return err
 }
 
+// 显式切换失败且导致原有服务停机才提醒。自动恢复和额度重载由各自调用方报告。
 func (rt *Runtime) apply(ctx context.Context, c engine.Candidate) error {
+	before := rt.engine.Status()
+	rt.observeExit(before)
+	err := rt.applyCore(ctx, c)
+	if err != nil && before.Running {
+		after := rt.engine.Status()
+		if after.Running && !before.StartedAt.Equal(*after.StartedAt) {
+			if restored, ok := rt.engine.Current(); ok {
+				rt.checkInbounds(restored, *after.StartedAt)
+			}
+		} else if !after.Running && !rt.observeExit(after) && ctx.Err() == nil {
+			code := "apply.failed"
+			if err == errStartupStats {
+				code = "apply.stats"
+			}
+			if err == errStartupSave || err == errStartupGap {
+				code = "apply.save"
+			}
+			rt.recordIncident(runtimeIncident{Code: code})
+		}
+	}
+	return err
+}
+
+var (
+	errStartupStats = i18n.New("启动后统计初始化失败，独立核心已停止；未采集尾流未知", "Statistics failed to initialize after start; core stopped, unmeasured traffic unknown")
+	errStartupGap   = i18n.New("无法记录统计关闭期间的用量缺口，独立核心已停止", "Cannot record the usage gap while statistics were off; core stopped")
+	errStartupSave  = i18n.New("运行历史保存失败，独立核心已停止；请重新预检并应用", "Failed to save run history; core stopped, run preflight and apply again")
+)
+
+func (rt *Runtime) applyCore(ctx context.Context, c engine.Candidate) error {
 	c.Diagnostics = rt.logs
 	record, err := rt.snapshot(c)
 	if err != nil {
@@ -279,13 +311,14 @@ func (rt *Runtime) apply(ctx context.Context, c engine.Candidate) error {
 		if err = rt.checkpointStarted(ctx); err != nil {
 			_ = rt.engine.Stop()
 			_ = rt.markStopped(context.Background(), true)
-			rt.issue = i18n.T("启动后统计初始化失败，独立核心已停止；未采集尾流未知", "Statistics failed to initialize after start; core stopped, unmeasured traffic unknown")
-			return errors.New(rt.issue)
+			rt.issue = errStartupStats.Error()
+			rt.logs.Add("xray.stats.failed")
+			return errStartupStats
 		}
 		if c.StatsAddress == "" {
 			if err = rt.markStopped(ctx, true); err != nil {
 				_ = rt.engine.Stop()
-				return i18n.New("无法记录统计关闭期间的用量缺口，独立核心已停止", "Cannot record the usage gap while statistics were off; core stopped")
+				return errStartupGap
 			}
 		}
 	} else if err = rt.markStopped(ctx, false); err != nil {
@@ -297,8 +330,8 @@ func (rt *Runtime) apply(ctx context.Context, c engine.Candidate) error {
 	if _, err = rt.state.SaveDocument(ctx, appliedDocument, pendingRevision, data); err != nil {
 		_ = rt.engine.Stop()
 		_ = rt.markStopped(context.Background(), true)
-		rt.issue = i18n.T("运行历史保存失败，独立核心已停止；请重新预检并应用", "Failed to save run history; core stopped, run preflight and apply again")
-		return errors.New(rt.issue)
+		rt.issue = errStartupSave.Error()
+		return errStartupSave
 	}
 	rt.issue = ""
 	if err = rt.setAutoResume(ctx, c.Inbounds > 0); err != nil {
@@ -306,7 +339,13 @@ func (rt *Runtime) apply(ctx context.Context, c engine.Candidate) error {
 	}
 	if c.Inbounds > 0 {
 		rt.logs.Add("xray.applied")
+		if status := rt.engine.Status(); status.Running {
+			rt.checkInbounds(c, *status.StartedAt)
+		} else {
+			rt.observeExit(status)
+		}
 	} else {
+		rt.check = listenerCheck{State: "empty"}
 		rt.logs.Add("xray.empty")
 	}
 	return nil
@@ -385,7 +424,7 @@ func (rt *Runtime) enforce(ctx context.Context, c engine.Candidate, now time.Tim
 	if err = os.WriteFile(c.File, data, 0600); err != nil {
 		return i18n.New("无法保存限制配置快照", "Cannot save the limit configuration snapshot")
 	}
-	if err = rt.apply(ctx, c); err != nil {
+	if err = rt.applyCore(ctx, c); err != nil {
 		return i18n.New("限制重载失败，已停止独立核心，未恢复过期或用尽客户端", "Limit reload failed; core stopped and expired or exhausted clients were not restored")
 	}
 	rt.logs.Add("xray.limits")
@@ -393,9 +432,10 @@ func (rt *Runtime) enforce(ctx context.Context, c engine.Candidate, now time.Tim
 }
 
 func (rt *Runtime) guard(ctx context.Context) error {
+	rt.guardReason = "guard.invalid"
 	c, running := rt.engine.Current()
 	if !running {
-		if rt.engine.Status().UnexpectedExit {
+		if rt.observeExit(rt.engine.Status()) {
 			rt.issue = i18n.T("自有核心异常退出，未自动重启；已存累计保留，未采集尾流未知，请检查后重新预检并应用", "The core exited unexpectedly and was not restarted; saved totals kept, unmeasured traffic unknown, check and run preflight and apply again")
 			if rt.setAutoResume(ctx, false) != nil {
 				rt.issue = i18n.T("自有核心异常退出，且自动恢复标记清除失败；面板重启时可能自动恢复上次应用", "The core exited unexpectedly and clearing the auto-resume mark failed; o-ui may auto-resume the last applied configuration on restart")
@@ -417,6 +457,7 @@ func (rt *Runtime) guard(ctx context.Context) error {
 	if err := rt.checkpointCurrent(ctx); err != nil {
 		if ctx.Err() == nil && err != errStatsQuery && err != errStatsTimeout {
 			if err == errStatsSave {
+				rt.guardReason = "guard.save"
 				log.Print("xray.guard: checkpoint_save_failed")
 			} else {
 				log.Print("xray.guard: checkpoint_invalid")
@@ -426,6 +467,7 @@ func (rt *Runtime) guard(ctx context.Context) error {
 	}
 	err := rt.enforce(ctx, c, time.Now())
 	if err != nil && ctx.Err() == nil {
+		rt.guardReason = "guard.limit"
 		log.Print("xray.guard: limit_enforcement_failed")
 	}
 	return err
@@ -449,7 +491,9 @@ func (rt *Runtime) guardTick(ctx context.Context, retryFor *time.Time) error {
 		return err
 	}
 	reason := "stats_query_failed"
+	rt.guardReason = "guard.query"
 	if err == errStatsTimeout {
+		rt.guardReason = "guard.timeout"
 		reason = "stats_query_timeout"
 	}
 	started := rt.engine.Status().StartedAt
@@ -464,10 +508,12 @@ func (rt *Runtime) guardTick(ctx context.Context, retryFor *time.Time) error {
 		return nil
 	}
 	if checkErr != nil {
+		rt.guardReason = "guard.policy"
 		log.Print("xray.guard: policy_or_ledger_invalid")
 		return checkErr
 	}
 	if changed {
+		rt.guardReason = "guard.due"
 		log.Printf("xray.guard: %s limit_due", reason)
 		return err
 	}
@@ -488,7 +534,9 @@ func (rt *Runtime) watch(ctx context.Context) {
 		case <-ticker.C:
 			rt.mu.Lock()
 			if ctx.Err() == nil {
+				wasRunning := rt.engine.Status().Running
 				if err := rt.guardTick(ctx, &retryFor); err != nil {
+					unexpected := rt.observeExit(rt.engine.Status())
 					_ = rt.engine.Stop()
 					_ = rt.markStopped(context.Background(), true)
 					rt.issue = i18n.T(err.Error()+"；为避免未受控访问，独立核心已停止，已存用量保留", i18n.Translate(err.Error(), "en")+"; to avoid uncontrolled access the core was stopped and saved usage kept")
@@ -496,6 +544,9 @@ func (rt *Runtime) watch(ctx context.Context) {
 						rt.issue = i18n.T(rt.issue+"；自动恢复标记清除失败", i18n.Translate(rt.issue, "en")+"; clearing the auto-resume mark failed")
 					}
 					rt.logs.Add("xray.guard")
+					if wasRunning && !unexpected {
+						rt.recordIncident(runtimeIncident{Code: rt.guardReason})
+					}
 				}
 			}
 			rt.mu.Unlock()

@@ -77,6 +77,11 @@ type Runtime struct {
 	plan        *planAccount
 	public      *publicLookup
 	business    businessTraffic
+
+	check        listenerCheck
+	lastIncident *runtimeIncident
+	reportedExit time.Time
+	guardReason  string
 }
 
 func lockRuntimeDirectory(root string) (*os.File, error) {
@@ -140,6 +145,8 @@ func NewRuntime(manager *core.Manager, state *store.Store, root string, panelTLS
 		_ = lock.Close()
 		return nil, err
 	}
+	rt.loadIncident(context.Background())
+	rt.check.State = "checking"
 	ctx, cancel := context.WithCancel(context.Background())
 	rt.cancel = cancel
 	rt.monitor = monitor.New(root)
@@ -530,7 +537,10 @@ func registerRuntime(mux *http.ServeMux, rt *Runtime) {
 			respond(w, 503, map[string]string{"error": i18n.T("核心运行控制未启用", "Core runtime control is not enabled")})
 			return
 		}
-		respond(w, 200, rt.engine.Status())
+		rt.mu.Lock()
+		view := rt.runtimeView(i18n.RequestLang(r))
+		rt.mu.Unlock()
+		respond(w, 200, view)
 	})
 	for _, action := range []string{"preflight", "apply", "stop"} {
 		mux.HandleFunc("POST /api/runtime/"+action, func(w http.ResponseWriter, r *http.Request) {
@@ -579,7 +589,7 @@ func registerRuntime(mux *http.ServeMux, rt *Runtime) {
 					return
 				}
 			}
-			respond(w, 200, rt.engine.Status())
+			respond(w, 200, rt.runtimeView(i18n.RequestLang(r)))
 		})
 	}
 }

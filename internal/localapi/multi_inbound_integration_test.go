@@ -119,8 +119,12 @@ func TestOfficialMultiInboundClient(t *testing.T) {
 	}
 	apply()
 	rt.mu.Lock()
+	check := rt.runtimeView("zh").Check
 	exported, err := rt.connection(ctx, connectionRequest{ClientID: "client-one", WorkspaceRevision: revision})
 	rt.mu.Unlock()
+	if check.State != "ready" || check.Ready != 2 || check.Total != 2 {
+		t.Fatal("启动自检应只包含 XHTTP 与 HY2 两个有效监听", check)
+	}
 	if err != nil || len(exported.Nodes) != 2 {
 		t.Fatal("multi connection", err)
 	}

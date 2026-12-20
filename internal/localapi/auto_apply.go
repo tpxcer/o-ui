@@ -73,6 +73,6 @@ func registerApplySaved(mux *http.ServeMux, rt *Runtime) {
 			respond(w, 422, map[string]string{"error": err.Error()})
 			return
 		}
-		respond(w, 200, rt.engine.Status())
+		respond(w, 200, rt.runtimeView(i18n.RequestLang(r)))
 	})
 }

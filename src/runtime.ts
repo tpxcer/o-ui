@@ -9,12 +9,34 @@ import { locale, t } from './i18n.ts';
 export interface RuntimeStatus {
   running: boolean; version?: string; workspaceRevision: number; settingsRevision: number; inbounds: number; startedAt?: string;
   unexpectedExit?: boolean; exitedAt?: string;
+  check?: { state: 'checking' | 'ready' | 'missing' | 'unknown' | 'failed' | 'stopped' | 'empty'; ready: number; total: number; missing?: string[]; at?: string };
+  lastIncident?: { at: string; reason: string };
+}
+export function listenerCheckText(status: RuntimeStatus): string {
+  const check = status.check;
+  if (!check) return '';
+  const counts = `${check.ready}/${check.total}`;
+  switch (check.state) {
+    case 'checking': return t('正在检查 Xray 与入站监听…', 'Checking Xray and inbound listeners…');
+    case 'ready': return `${t('启动自检通过 · 入站监听', 'Startup check passed · listeners')} ${counts}`;
+    case 'missing': return `${t('启动自检 · 入站监听', 'Startup check · listeners')} ${counts} · ${t('缺少', 'Missing')} ${check.missing?.join(', ') ?? ''}`;
+    case 'unknown': return t('未能核实入站监听，请检查系统权限', 'Could not verify listeners. Check system permissions.');
+    case 'failed': return t('Xray 未运行，请查看最近异常', 'Xray is down. Check the last incident.');
+    case 'empty': return t('没有有效入站，Xray 保持停止', 'No active inbounds. Xray remains stopped.');
+    case 'stopped': return t('Xray 保持停止，已跳过监听检查', 'Xray remains stopped. Listener check skipped.');
+  }
+}
+export function incidentText(status: RuntimeStatus): string {
+  const last = status.lastIncident;
+  if (!last) return '';
+  return `${t('最近异常', 'Last incident')} · ${new Date(last.at).toLocaleString(locale, { hour12: false })} · ${last.reason}`;
 }
 // 参照OUI：一键按已保存配置重启（停止时即启动），或直接停止Xray。
 export async function applySavedConfig(): Promise<RuntimeStatus> { return api<RuntimeStatus>('runtime/apply-saved', jsonBody('POST', {})); }
 export async function stopCore(): Promise<RuntimeStatus> { return api<RuntimeStatus>('runtime/stop', jsonBody('POST', {})); }
 export function runtimeStatusText(status: RuntimeStatus | null): string {
   if (!status) return t('核心运行状态未连接', 'Core status unavailable');
+  if (status.check?.state === 'checking') return t('正在检查 Xray…', 'Checking Xray…');
   if (status.running) return `${t('运行中 v', 'Running v')}${status.version ?? ''} · ${status.inbounds} ${t('条代理入站', 'proxy inbounds')}`;
   return status.unexpectedExit ? t('Xray 异常退出 · 未自动重启，请检查后点“重启”', 'Xray exited unexpectedly · not restarted automatically; check, then click Restart') : t('Xray 已停止', 'Xray stopped');
 }

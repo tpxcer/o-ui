@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"independent-panel/internal/core"
-	"independent-panel/internal/engine"
 	"independent-panel/internal/store"
 )
 
@@ -121,9 +120,9 @@ func TestPanelRestartProcessResumesCore(t *testing.T) {
 		}
 		return body
 	}
-	status := func() engine.Status {
+	status := func() runtimeView {
 		t.Helper()
-		var result engine.Status
+		var result runtimeView
 		if json.Unmarshal(call("GET", "runtime/status", nil, 200), &result) != nil {
 			t.Fatal("invalid runtime status")
 		}
@@ -143,8 +142,8 @@ func TestPanelRestartProcessResumesCore(t *testing.T) {
 	call("PUT", "settings", store.Document{Data: data}, 200)
 	call("POST", "runtime/apply", runtimeRequest{Version: version, WorkspaceRevision: 1, SettingsRevision: 1}, 200)
 	before := status()
-	if !before.Running || before.StartedAt == nil {
-		t.Fatal("core not running before restart")
+	if !before.Running || before.StartedAt == nil || before.Check.State != "ready" || before.Check.Ready != 1 || before.Check.Total != 1 || before.LastIncident != nil {
+		t.Fatal("首次启动自检失败", before.Check, before.LastIncident)
 	}
 	pid := command.Process.Pid
 	call("POST", "panel/restart", struct{}{}, 202)
@@ -169,6 +168,9 @@ func TestPanelRestartProcessResumesCore(t *testing.T) {
 	for {
 		after := status()
 		if after.Running && after.StartedAt != nil && after.StartedAt.After(*before.StartedAt) && after.Version == version && after.WorkspaceRevision == 1 && after.SettingsRevision == 1 {
+			if after.Check.State != "ready" || after.Check.Ready != 1 || after.Check.Total != 1 || !after.Check.At.After(before.Check.At) || after.LastIncident != nil {
+				t.Fatal("恢复后未重新验证监听或误报异常", after.Check, after.LastIncident)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -241,6 +243,9 @@ func TestPanelRestartProcessResumesCore(t *testing.T) {
 	for {
 		after := status()
 		if after.Running && after.Version == version && after.WorkspaceRevision == 1 && after.SettingsRevision == 1 {
+			if after.Check.State != "ready" || after.Check.Ready != 1 || after.Check.Total != 1 || !after.Check.At.After(before.Check.At) || after.LastIncident != nil {
+				t.Fatal("恢复后未重新验证监听或误报异常", after.Check, after.LastIncident)
+			}
 			break
 		}
 		if time.Now().After(deadline) {

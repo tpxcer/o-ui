@@ -73,6 +73,45 @@ func TestDecideIPLimit(t *testing.T) {
 	}
 }
 
+func TestIPLimitNoticeUsesObservedCountOnPartialBan(t *testing.T) {
+	t.Setenv("O_UI_DEFAULT_LANG", "zh")
+	calls := botFixture(t)
+	state, rt, _, _ := subscriptionFixture(t)
+	saveBotSettings(t, rt)
+	ctx := context.Background()
+	doc, err := state.ReadDocument(ctx, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := strings.Replace(string(doc.Data), `"ipLimit":0`, `"ipLimit":1`, 1)
+	if _, err := state.SaveDocument(ctx, "workspace", doc.Revision, json.RawMessage(data)); err != nil {
+		t.Fatal(err)
+	}
+	previousBan, previousSample := runIPBan, sampleOnlineIPs
+	t.Cleanup(func() { runIPBan, sampleOnlineIPs = previousBan, previousSample })
+	now := time.Now()
+	sampleOnlineIPs = func(context.Context, *Runtime) (map[string][]onlineIP, error) {
+		return map[string][]onlineIP{"client-client-one": {
+			{"192.0.2.1", now.Add(-time.Minute)}, {"192.0.2.2", now.Add(-time.Second)}, {"192.0.2.3", now},
+		}}, nil
+	}
+	runIPBan = func(_ context.Context, args ...string) (string, error) {
+		if args[0] == "ban" && args[1] == "192.0.2.2" {
+			return "", errIPLimitHelper
+		}
+		return "ok", nil
+	}
+	rt.ipLimitTick(ctx, now)
+	deadline := time.Now().Add(3 * time.Second)
+	for len(calls()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	text, _ := lastReply(t, calls())
+	if !strings.Contains(text, "🔴 <b>3 / 1 在线 IP · 超限</b>") || !strings.Contains(text, "已封禁 10 分钟：192.0.2.1") || strings.Contains(text, "192.0.2.2") {
+		t.Fatal("应保留决策时在线数，封禁列表只显示成功执行的地址", text)
+	}
+}
+
 func TestIPLimitTickBansUnbansAndRebuilds(t *testing.T) {
 	s, rt, handler, cookie := subscriptionFixture(t)
 	ctx := context.Background()
@@ -720,6 +759,7 @@ func TestIPLimitViewExposesAppliedEndpointsOnlyWhenKnown(t *testing.T) {
 	var decoded struct {
 		EndpointsKnown bool `json:"endpointsKnown"`
 		Clients        map[string]struct {
+			Limit     *int                  `json:"limit"`
 			Endpoints []ipLimitEndpointView `json:"endpoints"`
 		} `json:"clients"`
 	}
@@ -727,6 +767,9 @@ func TestIPLimitViewExposesAppliedEndpointsOnlyWhenKnown(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := decoded.Clients["client-a"].Endpoints
+	if limit := decoded.Clients["client-a"].Limit; limit == nil || *limit != 1 {
+		t.Fatal("未返回已应用的 IP 上限")
+	}
 	if !decoded.EndpointsKnown || len(got) != 1 || got[0].Port != 18443 || got[0].Protocol != "tcp" {
 		t.Fatalf("expected endpointsKnown=true and only applied endpoint 18443/tcp, got known=%v endpoints=%+v", decoded.EndpointsKnown, got)
 	}
@@ -745,7 +788,7 @@ func TestIPLimitViewExposesAppliedEndpointsOnlyWhenKnown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawUnknown), `"endpointsKnown":false`) || strings.Contains(string(rawUnknown), `"endpoints"`) {
+	if !strings.Contains(string(rawUnknown), `"endpointsKnown":false`) || strings.Contains(string(rawUnknown), `"endpoints"`) || strings.Contains(string(rawUnknown), `"limit"`) {
 		t.Fatalf("unknown endpoints must expose endpointsKnown=false and omit endpoints: %s", string(rawUnknown))
 	}
 }

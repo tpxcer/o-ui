@@ -260,6 +260,9 @@ func onlineMessage(event onlineEvent, inbounds, ips []string, lang string) strin
 		lines = append(lines, label+strings.Join(addresses, say("、", ", ")))
 	}
 	if event.online {
+		if event.traffic.overLimit() || event.traffic.autoBanned {
+			lines = append(lines, event.traffic.text(lang))
+		}
 		return strings.Join(append(lines, say("⏰ 上线时间：", "⏰ Online at: ")+code(event.session.start.Local().Format("2006-01-02 15:04:05"))), "\n")
 	}
 	offline := event.traffic.lastOnline
@@ -383,11 +386,15 @@ func registerTelegramNotify(mux *http.ServeMux, state *store.Store) {
 }
 
 func (rt *Runtime) notifyOnline(ctx context.Context, s telegramSettings, sessions map[string]onlineSession, now time.Time) {
-	draft, _, traffic, err := rt.telegramData(ctx, false)
+	set, _, err := readTelegramNotify(ctx, rt.state)
 	if err != nil {
 		return
 	}
-	set, _, err := readTelegramNotify(ctx, rt.state)
+	if len(set) == 0 {
+		clear(sessions)
+		return
+	}
+	draft, _, traffic, err := rt.telegramData(ctx, true)
 	if err != nil {
 		return
 	}
@@ -418,11 +425,9 @@ func (rt *Runtime) notifyOnline(ctx context.Context, s telegramSettings, session
 		}
 		return seen
 	}
-	// 每轮通知只读取一次当前核心的有效 IP 快照，避免混用重启前的连接。
-	sample := rt.iplimit.snapshotFor(rt.currentEngineGen(), now)
 	onlineIPs := func(id string) []string {
 		ips := []string{}
-		for _, item := range sample.online[id] {
+		for _, item := range traffic[id].sampledIPs {
 			ips = append(ips, item.IP)
 		}
 		return ips

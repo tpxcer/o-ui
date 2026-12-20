@@ -5,7 +5,7 @@ import { createIcons, Link, Gauge, LogIn, Users, Settings, Wrench, PanelLeftClos
 import { demo, linePath, percent, resourceColor, samples } from './model.ts';
 import { initManagement } from './management.ts';
 import { initCore } from './core.ts';
-import { applySavedConfig, initRuntime, runtimeStatusText, stopCore } from './runtime.ts';
+import { applySavedConfig, incidentText, initRuntime, listenerCheckText, runtimeStatusText, stopCore } from './runtime.ts';
 import { initBackup } from './backup.ts';
 import { initMonitor } from './monitor.ts';
 import { initLogs } from './logs.ts';
@@ -125,7 +125,9 @@ app.innerHTML = `
           <dl>${field(t('节点', 'Node'), 'demo-01 / US, California')}${field(t('套餐', 'Plan'), `<span class="package-plan-name">${t('演示套餐 · 2核 / 2GB / 40GB', 'Demo plan · 2 cores / 2GB / 40GB')}</span><div class="package-resources" aria-label="${t('套餐资源', 'Plan resources')}"><span class="tag">RAM 2.00 GB</span><span class="tag">Disk 40.00 GB</span></div>`)}</dl><dl class="package-network">${field(t('服务商 IP', 'Provider IP'), demo.ipv4, true)}${field('PTR', 'demo.example', true)}</dl>
         </div>
       </section>
-      <section class="card xray-card" aria-labelledby="xray-title"><header class="card-header"><h2 id="xray-title"><button class="core-title-trigger" data-action="core-open" aria-label="${t('Xray版本管理', 'Xray version management')}">Xray</button></h2><span class="core-stopped" id="core-home-status">${t('核心管理待连接 · 代理未启动', 'Core management not connected · proxy not started')}</span></header><div class="actions four-actions">
+      <section class="card xray-card" aria-labelledby="xray-title"><header class="card-header"><h2 id="xray-title"><button class="core-title-trigger" data-action="core-open" aria-label="${t('Xray版本管理', 'Xray version management')}">Xray</button></h2><span class="core-stopped" id="core-home-status">${t('核心管理待连接 · 代理未启动', 'Core management not connected · proxy not started')}</span></header>
+      <div class="core-check" id="core-check" role="status" hidden></div><div class="core-check" id="core-incident" hidden></div>
+      <div class="actions four-actions">
         ${action(t('日志', 'Logs'), 'list', 'xray-log')}${action(t('停止', 'Stop'), 'power', 'stop')}${action(t('重启', 'Restart'), 'rotate-cw', 'restart')}${action(t('切换版本', 'Switch version'), 'wrench', 'core-version')}
       </div></section>
       <section class="card panel-card" aria-labelledby="panel-title"><header class="card-header info-tip-host"><h2 id="panel-title">o-ui <span class="version-tag">${t('原型', 'prototype')}</span></h2><span class="info-tip release-notes-tip" id="release-notes-tip" hidden><button type="button" class="info-tip-button release-notes-button" aria-expanded="false" aria-describedby="release-notes-text">${t('更新说明', 'Release notes')}</button><span class="info-tip-text" id="release-notes-text" role="tooltip">${t('正在读取发布说明…', 'Loading release notes…')}</span></span></header><div class="actions four-actions">
@@ -358,7 +360,7 @@ async function checkUpdate(): Promise<void> {
     if (v.updateAvailable) notes = (v.notes ?? []).map(note => lang === 'en' ? note.en : note.zh);
     if (v.issue) text = v.issue;
     else if (v.updateAvailable) {
-      text = `${t('发现新版本 ', 'New version ')}${v.latest}${t('（当前 ', ' is available (current ')}${v.current}${t('）。', '). ')}${v.canUpgrade ? t('点“立即升级”在线升级，升级期间面板与代理会中断约半分钟，数据和配置会保留，失败会自动回退。', 'Click Update now to upgrade online; the panel and proxies stop for about half a minute, data and settings are kept, and a failed update rolls back.') : t('请在服务器上运行一次 o-ui update 升级（之后即可在网页上一键升级），数据和配置会保留。', 'Run o-ui update on the server once (after that you can update from the web); data and settings are kept.')}`;
+      text = `${t('发现新版本 ', 'New version ')}${v.latest}${t('（当前 ', ' is available (current ')}${v.current}${t('）。', '). ')}${v.canUpgrade ? t('点“立即升级”在线升级，升级期间面板与代理会中断约半分钟，保留数据和配置。面板启动失败会回退，Xray 自检异常会单独提示。', 'Click Update now to upgrade online; the panel and proxies stop for about half a minute, data and settings are kept. Panel startup failures trigger rollback. Xray check failures are shown separately.') : t('请在服务器上运行一次 o-ui update 升级（之后即可在网页上一键升级），数据和配置会保留。', 'Run o-ui update on the server once (after that you can update from the web); data and settings are kept.')}`;
       if (v.canUpgrade) upgrade = v.latest ?? '';
     } else text = `${t('已是最新版本 ', 'You are on the latest version ')}${v.current}${t('。', '.')}`;
   } catch (reason) { text = (reason as Error).message; }
@@ -461,9 +463,21 @@ const runtime = initRuntime((status, at) => {
   if (authenticated) {
     prismMascots?.setMood(!status ? 'unknown' : status.running ? 'running' : status.unexpectedExit ? 'error' : 'stopped');
   }
+  const state = status?.check?.state;
+  const warning = state === 'missing' || state === 'failed' || status?.unexpectedExit;
+  const check = document.querySelector<HTMLElement>('#core-check')!;
+  const incident = document.querySelector<HTMLElement>('#core-incident')!;
+  const summary = status && state !== 'checking' ? listenerCheckText(status) : '';
+  const recent = status ? incidentText(status) : '';
+  if (check.textContent !== summary) check.textContent = summary;
+  check.hidden = !summary;
+  check.dataset.state = state ?? '';
+  if (incident.textContent !== recent) incident.textContent = recent;
+  incident.hidden = !recent;
+  incident.dataset.state = state === 'failed' ? 'failed' : '';
   const label = document.querySelector('#core-home-status');
   if (label) {
-    const text = runtimeStatusText(status), tone = `core-stopped status-badge is-${status?.running ? 'good' : status?.unexpectedExit ? 'bad' : 'muted'}`;
+    const text = runtimeStatusText(status), tone = `core-stopped status-badge is-${warning ? 'bad' : state === 'unknown' ? 'warn' : status?.running ? 'good' : 'muted'}`;
     // 每5秒刷新一次状态，内容没变就不重写，避免打扰读屏。
     if (label.textContent !== text || label.className !== tone) { label.className = tone; label.replaceChildren(document.createElement('b'), text); }
   }

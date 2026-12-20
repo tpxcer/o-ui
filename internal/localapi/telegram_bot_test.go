@@ -303,3 +303,64 @@ func TestTelegramLiveStatusUsesUnblockedIPs(t *testing.T) {
 		t.Fatal("sampling failure must not be reported as offline")
 	}
 }
+
+func TestTelegramIPLimitDisplay(t *testing.T) {
+	now := time.Now()
+	client := clientDraft{ID: "one", Name: "A&B", Enabled: true, InboundID: "a", IPLimit: 1}
+	draft := workspaceDraft{Clients: []clientDraft{client}, Inbounds: []inboundDraft{{ID: "a", Enabled: true, Port: 8443}}}
+	targets := ipLimitTargetsFromDraft(draft)
+	online := map[string][]onlineIP{"one": {{IP: "192.0.2.1"}, {IP: "192.0.2.2"}, {IP: "192.0.2.3"}, {IP: "192.0.2.3"}}}
+	status := func(limit int, bans ...ipBan) trafficSnapshot {
+		target := targets[client.ID]
+		target.Limit = limit
+		targets[client.ID] = target
+		views := ipLimitClients(online, ipLimitRecord{Bans: bans}, targets, true, now)
+		return telegramSnapshots(draft, traffic.Empty(), views, true, true, now)[client.ID]
+	}
+	over := status(2)
+	text := clientDetail(client, "a", over, "zh")
+	if !strings.Contains(text, "A&amp;B") || !strings.Contains(text, "🔴 <b>3 / 2 在线 IP · 超限</b>") {
+		t.Fatal(text)
+	}
+	// 通过本地 Bot API 模拟器检查真正发送的键盘，按钮只含纯文本。
+	calls := botFixture(t)
+	send := func(s trafficSnapshot) string {
+		telegramReply(context.Background(), telegramFixtureToken, "1001", s.text("en"), [][]tgButton{{clientListButton(client, s, "zh")}})
+		_, keyboard := lastReply(t, calls())
+		return keyboard
+	}
+	if keyboard := send(over); !strings.Contains(keyboard, `"style":"danger"`) || !strings.Contains(keyboard, `"callback_data":"c:one"`) || !strings.Contains(keyboard, "IP 超限 3/2") {
+		t.Fatal(keyboard)
+	}
+	ban := ipBan{ClientID: client.ID, IP: "192.0.2.1", Port: 8443, Protocol: "tcp", Until: now.Add(time.Minute)}
+	applied := status(2, ban)
+	if applied.overLimit() || !strings.Contains(applied.text("zh"), "2 / 2 在线 IP · 🔴 <b>超限已封禁</b>") || strings.Contains(send(applied), "danger") {
+		t.Fatal(applied)
+	}
+	shared, manual, pending := ban, ban, ban
+	shared.ClientID = "other"
+	manual.Manual = true
+	pending.Until = now
+	unknown := telegramSnapshots(draft, traffic.Empty(), nil, true, true, now)[client.ID]
+	for _, s := range []trafficSnapshot{status(0), status(3), status(2, shared), status(2, manual), status(2, pending), unknown} {
+		if s.overLimit() || s.autoBanned || strings.Contains(s.text("zh"), "🔴") || strings.Contains(send(s), "style") {
+			t.Fatalf("未超限或无法判断时不得标红：%+v", s)
+		}
+	}
+	if status(0).text("zh") != "3 / ∞ 在线 IP" || unknown.text("zh") != "— / 1 在线 IP" {
+		t.Fatal("不限和采集异常必须区分")
+	}
+	event := onlineEvent{client: client, online: true, traffic: over}
+	history := []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"}
+	if !strings.Contains(onlineMessage(event, nil, history, "en"), "🔴 <b>3 / 2 online IPs · Over limit</b>") {
+		t.Fatal("上线通知须使用实时在线数")
+	}
+	event.traffic = status(3)
+	if strings.Contains(onlineMessage(event, nil, history, "zh"), "🔴") {
+		t.Fatal("会话历史 IP 数不能触发超限")
+	}
+	event.traffic, event.online = over, false
+	if strings.Contains(onlineMessage(event, nil, history, "zh"), "🔴") {
+		t.Fatal("下线通知不能把历史 IP 标为当前超限")
+	}
+}

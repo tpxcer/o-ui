@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"independent-panel/internal/i18n"
+	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -19,8 +20,21 @@ func (b *socketOutput) Write(data []byte) (int, error) {
 }
 
 func readSockets(ctx context.Context, pid int32) (int, int, error) {
-	// 固定系统程序、数字字段，无DNS/地址输出；非零退出不能当空集合。
-	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-a", "-p", strconv.Itoa(int(pid)), "-i", "-FpftPT")
+	return collectSockets(ctx, pid, nil)
+}
+
+func readListeners(ctx context.Context, pid int32) (listeners, error) {
+	ports := listeners{}
+	_, _, err := collectSockets(ctx, pid, ports)
+	return ports, err
+}
+
+func collectSockets(ctx context.Context, pid int32, ports listeners) (int, int, error) {
+	fields := "-FpftPT"
+	if ports != nil {
+		fields += "n"
+	}
+	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-a", "-p", strconv.Itoa(int(pid)), "-i", fields)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin"}
 	var out, diagnostic socketOutput
 	cmd.Stdout, cmd.Stderr = &out, &diagnostic
@@ -31,11 +45,16 @@ func readSockets(ctx context.Context, pid int32) (int, int, error) {
 	if err != nil || diagnostic.Len() != 0 {
 		return 0, 0, i18n.New("无法完整读取自有核心套接字", "Could not fully read the core's sockets")
 	}
-	return parseSockets(out.String(), pid)
+	return parseSocketsInto(out.String(), pid, ports)
 }
 
 func parseSockets(output string, pid int32) (int, int, error) {
+	return parseSocketsInto(output, pid, nil)
+}
+
+func parseSocketsInto(output string, pid int32, ports listeners) (int, int, error) {
 	tcp, udp := 0, 0
+	name := ""
 	owner, family, protocol, status := "", "", "", ""
 	file := false
 	flush := func() bool {
@@ -54,6 +73,20 @@ func parseSockets(output string, pid int32) (int, int, error) {
 		if protocol == "UDP" {
 			udp++
 		}
+		if ports != nil && (protocol == "TCP" && status == "LISTEN" || protocol == "UDP" && !strings.Contains(name, "->")) {
+			if strings.HasPrefix(name, "*:") {
+				host := "0.0.0.0"
+				if family == "IPv6" {
+					host = "[::]"
+				}
+				name = host + name[1:]
+			}
+			addr, err := netip.ParseAddrPort(name)
+			if err != nil {
+				return false
+			}
+			ports[listener{protocol, netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())}] = true
+		}
 		return true
 	}
 	for _, line := range strings.Split(output, "\n") {
@@ -70,7 +103,12 @@ func parseSockets(output string, pid int32) (int, int, error) {
 			if !flush() {
 				return 0, 0, i18n.New("套接字结构无效", "Invalid socket structure")
 			}
-			file, family, protocol, status = true, "", "", ""
+			file, family, protocol, status, name = true, "", "", "", ""
+		case 'n':
+			if ports == nil {
+				return 0, 0, i18n.New("未知套接字字段", "Unknown socket field")
+			}
+			name = line[1:]
 		case 't':
 			family = line[1:]
 		case 'P':

@@ -18,6 +18,14 @@ import (
 
 const supervisorArgument = "--internal-core-supervisor"
 
+func exitInfo(state *os.ProcessState, supervisor bool) ExitInfo {
+	info := ExitInfo{Supervisor: supervisor, Code: state.ExitCode()}
+	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		info.Signal = int(status.Signal())
+	}
+	return info
+}
+
 type supervisorRequest struct {
 	Binary    string `json:"binary"`
 	File      string `json:"file"`
@@ -80,12 +88,14 @@ func Supervisor() (int, bool) {
 	go func() { err := cmd.Wait(); filter.Flush(); done <- err }()
 	select {
 	case err = <-done:
+		_ = json.NewEncoder(os.Stdout).Encode(exitInfo(cmd.ProcessState, false))
 		if err != nil {
 			return 1, true
 		}
 		return 0, true
 	case <-parentGone:
-	case <-stopSignal:
+	case sig := <-stopSignal:
+		_ = json.NewEncoder(os.Stdout).Encode(ExitInfo{Supervisor: true, Code: -1, Signal: int(sig.(syscall.Signal))})
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	select {
@@ -113,10 +123,10 @@ func startManaged(c Candidate, preflight bool) (*process, error) {
 		writer.Close()
 		return nil, err
 	}
-	defer pidReader.Close()
 	defer pidWriter.Close()
 	data, err := json.Marshal(supervisorRequest{Binary: c.Binary, File: c.File, Preflight: preflight})
 	if err != nil {
+		pidReader.Close()
 		writer.Close()
 		return nil, err
 	}
@@ -128,24 +138,31 @@ func startManaged(c Candidate, preflight bool) (*process, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	p := &process{cmd: cmd, lifetime: writer, done: make(chan struct{}), started: time.Now().UTC()}
 	if err = cmd.Start(); err != nil {
+		pidReader.Close()
 		writer.Close()
 		return nil, err
 	}
 	_ = pidWriter.Close()
+	// 同一条受限管道先报告核心 PID，结束时再报告核心的真实退出码或信号。
+	response := json.NewDecoder(io.LimitReader(pidReader, 256))
+	timeout := time.AfterFunc(2*time.Second, func() { _ = pidReader.Close() })
+	err = response.Decode(&p.corePID)
+	timeout.Stop()
 	go func() {
 		p.result = cmd.Wait()
 		// 监督进程自身异常退出时，清理仍在本次专属进程组内的子进程。
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = writer.Close()
 		p.exited = time.Now().UTC()
+		if response.Decode(&p.exit) != nil {
+			p.exit = exitInfo(cmd.ProcessState, true)
+		}
+		_ = pidReader.Close()
 		if !preflight && !p.stopping.Load() {
 			c.Diagnostics.Add("xray.unexpected")
 		}
 		close(p.done)
 	}()
-	timeout := time.AfterFunc(2*time.Second, func() { _ = pidReader.Close() })
-	err = json.NewDecoder(io.LimitReader(pidReader, 32)).Decode(&p.corePID)
-	timeout.Stop()
 	if err != nil || p.corePID <= 0 || p.corePID == int32(cmd.Process.Pid) {
 		_ = stop(p)
 		return nil, i18n.New("无法确认本次核心子进程", "Cannot confirm this core child process")

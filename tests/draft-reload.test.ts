@@ -757,6 +757,79 @@ test('在线状态与活跃未封禁 IP 关联：无活跃 IP、停机、失败�
   });
 });
 
+test('IP 超限只按未封禁的不同地址和生效上限标红，轮询恢复原按钮并区分封禁来源', async () => {
+  const state = workspaceFixture();
+  const client = { ...state.clients[0], enabled: true, expiresAt: null, ipLimit: 2 };
+  state.clients = [client];
+  const id = client.id, now = new Date().toISOString();
+  const online = ['192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.3'].map(ip => ({ ip, lastSeen: now }));
+  const endpoint = { port: 8443, protocol: 'tcp' };
+  const ban = { ...endpoint, clientId: id, ip: online[0].ip, until: new Date(Date.now() + 600_000).toISOString() };
+  const view = { online, endpoints: [endpoint], banned: [] as (typeof ban & { manual?: boolean })[], limit: 2 };
+  const sample = { sampleState: 'ready', serverTime: now, sampledAt: now, endpointsKnown: true, clients: { [id]: view } };
+  const traffic = { serverTime: now, sampledAt: now, collecting: true, totals: {}, issue: '' };
+  await withPage(async url => {
+    const path = String(url);
+    if (path.endsWith('/api/workspace')) return Response.json({ revision: 1, data: state });
+    if (path.endsWith('/api/runtime/traffic')) return Response.json(traffic);
+    if (path.endsWith('/api/runtime/iplimit')) return Response.json(sample);
+    if (path.endsWith('/api/panel/subscription')) return Response.json({ data: { enabled: false } });
+    return Response.json({ clients: [], botEnabled: true });
+  }, async (root, _dialogs, _confirmation, timers) => {
+    root.hidden = false;
+    const management = initManagement(root as unknown as HTMLElement, () => {}, () => {}, () => {}, true);
+    management.render('clients');
+    await settle();
+    const poll = async () => { timers.find(timer => timer.delay === 5000)!.callback(); await settle(); };
+    const html = () => root.querySelector('#list-content').innerHTML;
+    assert.match(html(), /class="text-button is-over-limit" data-op="iplimit"[^>]*>3 \/ 2 在线 IP/);
+    view.banned = [ban];
+    await poll();
+    assert.match(html(), /2 \/ 2 在线 IP/);
+    assert.match(html(), /超限已封禁 1/);
+    assert.doesNotMatch(html(), /is-over-limit/);
+    view.banned.push({ ...ban, ip: online[1].ip, manual: true });
+    await poll();
+    assert.match(html(), /已封禁 2（超限 1）/);
+    for (const other of [{ ...ban, manual: true }, { ...ban, clientId: 'other' }, { ...ban, until: now }]) {
+      view.banned = [other];
+      await poll();
+      assert.match(html(), /已封禁 1/);
+      assert.doesNotMatch(html(), /超限|is-over-limit/);
+    }
+    const row = new Control();
+    row.dataset.clientRow = id;
+    root.groups.set('[data-client-row]', [row]);
+    const button = row.querySelector('[data-client-ip]').querySelector('[data-op="iplimit"]');
+    view.banned = [];
+    await poll();
+    assert.equal(button.className, 'text-button is-over-limit');
+    assert.equal(button.textContent, '3 / 2 在线 IP');
+    for (const limit of [0, 3]) {
+      view.limit = limit;
+      await poll();
+      assert.equal(button.className, 'text-button');
+      assert.equal(button.textContent, `3 / ${limit || '∞'} 在线 IP`);
+    }
+    view.limit = 2;
+    await poll();
+    assert.match(button.className, /is-over-limit/);
+    sample.sampleState = 'stale';
+    await poll();
+    assert.equal(button.className, 'text-button');
+    assert.equal(button.textContent, '— / 2 在线 IP');
+    sample.sampleState = 'ready';
+    traffic.sampledAt = new Date(Date.now() - 60_000).toISOString();
+    await poll();
+    assert.equal(button.className, 'text-button');
+    traffic.sampledAt = now;
+    traffic.collecting = false;
+    await poll();
+    assert.equal(button.className, 'text-button');
+    assert.equal(button.textContent, '0 / 2 在线 IP');
+  });
+});
+
 test('弹窗手动封禁唯一在线 IP 后，客户端列表立即取消在线标记', async () => {
   const state = workspaceFixture();
   state.clients.forEach(client => { client.enabled = true; client.expiresAt = null; client.quotaGB = 0; });

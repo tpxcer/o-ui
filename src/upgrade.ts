@@ -1,5 +1,6 @@
 import { api, jsonBody } from './api.ts';
 import { t } from './i18n.ts';
+import { listenerCheckText, type RuntimeStatus } from './runtime.ts';
 import './upgrade.css';
 
 export type PanelVersion = { current: string; latest?: string; url?: string; notes?: { zh: string; en: string }[]; updateAvailable: boolean; issue?: string; canUpgrade?: boolean; update?: { state: string; from: string; to: string; code: number; at: number } };
@@ -49,20 +50,30 @@ export async function startUpgrade(target: string, onProgress: (percent: number 
   catch (reason) { fail((reason as Error).message); return; }
   note.textContent = t('面板与代理会重启，约需 1 分钟，请勿关闭页面', 'The panel and proxies restart; this takes about a minute. Keep this page open');
   const started = Date.now();
+  let panelUpdated = false;
   const poll = async (): Promise<void> => {
     try {
       const v = await api<PanelVersion>('panel/version');
       if (v.current === target) {
-        running = false; clearInterval(timer); progress = 100; paint();
+        panelUpdated = true;
         title.textContent = `${t('已升级到 ', 'Updated to ')}${target}`;
-        note.textContent = t('正在刷新页面…', 'Reloading…');
-        setTimeout(() => location.reload(), 800);
-        return;
+        note.textContent = t('正在检查 Xray 与入站监听…', 'Checking Xray and inbound listeners…');
+        const status = await api<RuntimeStatus>('runtime/status');
+        if (status.check?.state !== 'checking') {
+          running = false; clearInterval(timer); progress = 100; paint();
+          note.textContent = listenerCheckText(status) || t('请在首页核实 Xray 状态', 'Check Xray on the dashboard.');
+          setTimeout(() => location.reload(), 1800);
+          return;
+        }
       }
-      if (v.update && v.update.state === 'failed' && v.update.at >= since) { fail(`${t('升级失败（代码 ', 'The update failed (code ')}${v.update.code}${t('），仍在使用 ', '); still on ')}${v.current}${t('。请在服务器上查看 /var/lib/o-ui-update/output.log，或运行 o-ui update。', '. Check /var/lib/o-ui-update/output.log on the server, or run o-ui update.')}`); return; }
+      if (v.current !== target && v.update && v.update.state === 'failed' && v.update.at >= since) { fail(`${t('升级失败（代码 ', 'The update failed (code ')}${v.update.code}${t('），仍在使用 ', '); still on ')}${v.current}${t('。请在服务器上查看 /var/lib/o-ui-update/output.log，或运行 o-ui update。', '. Check /var/lib/o-ui-update/output.log on the server, or run o-ui update.')}`); return; }
     } catch { /* 面板重启期间暂时不可达 */ }
     if (Date.now() - started < 5 * 60_000) setTimeout(() => { void poll(); }, 3000);
-    else fail(t('5 分钟内没有完成升级。请在服务器上查看 /var/lib/o-ui-update/output.log，或运行 o-ui update。', 'The update did not finish within 5 minutes. Check /var/lib/o-ui-update/output.log on the server, or run o-ui update.'));
+    else if (panelUpdated) {
+      clearInterval(timer);
+      note.textContent = t('面板已更新，自检超时，请在首页核实 Xray 状态', 'Panel updated. Check timed out. Verify Xray on the dashboard.');
+      setTimeout(() => location.reload(), 1800);
+    } else fail(t('5 分钟内没有完成升级。请在服务器上查看 /var/lib/o-ui-update/output.log，或运行 o-ui update。', 'The update did not finish within 5 minutes. Check /var/lib/o-ui-update/output.log on the server, or run o-ui update.'));
   };
   setTimeout(() => { void poll(); }, 3000);
 }

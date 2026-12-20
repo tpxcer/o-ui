@@ -52,6 +52,7 @@ shift 3
 exec "$@"`,
   systemctl: `s=$FAKE_STATE
 echo "systemctl $*" >>"$s/calls.log"
+if [ "$1" = show ] && [ "$4" = InvocationID ]; then echo "$FAKE_INVOCATION"; exit 0; fi
 unit="$O_UI_ROOT_PREFIX/etc/systemd/system/o-ui.service"
 case "$1" in
   show) case "$4" in MainPID) echo "\${FAKE_MAIN_PID:-4242}" ;; Id) echo "\${FAKE_SERVICE_ID:-$2}" ;; ControlGroup) echo "\${FAKE_WEBSITE_CGROUP:-/system.slice/$2}" ;; LoadState) echo "\${FAKE_WEBSITE_LOAD:-loaded}" ;; TriggeredBy) printf '%s' "\${FAKE_WEBSITE_SOCKET:-}" ;; esac; exit 0 ;;
@@ -879,6 +880,26 @@ test('升级保留数据并保留上一版本；新版本启动失败自动回�
   assert.match(bad.out, /已回退到 v0\.2\.0/);
   assert.equal(await box.read('opt/o-ui/VERSION'), 'v0.2.0\n');
   assert.ok(existsSync(join(box.state, 'active')));
+});
+
+test('升级核验本轮 Xray 自检，监听缺失或旧结果不会触发回退或误报成功', async () => {
+  const box = await sandbox();
+  assert.equal(box.run(['install', '--package', box.pkg], [...start(), ...acme(), 'n']).status, 0);
+  const dir = join(box.root, 'var/lib/o-ui/panel/runtime'), id = '1'.repeat(32);
+  await mkdir(dir, { recursive: true });
+  for (const [report, expected] of [
+    [id + ' ready 4 4 ', '入站监听 4/4'],
+    [id + ' missing 1 3 UDP/444,TCP/445', '缺少 UDP/444,TCP/445'],
+    [id + ' failed 0 0 ', 'Xray 未恢复'],
+    [id + ' stopped 0 0 ', '保持停止'],
+    ['2'.repeat(32) + ' ready 4 4 ', '未能核实'],
+  ] as const) {
+    await writeFile(join(dir, 'startup-check'), report + '\n');
+    const result = box.run(['update', '--package', box.pkg], [], { FAKE_INVOCATION: id });
+    assert.equal(result.status, 0, result.out);
+    assert.ok(result.out.includes(expected), result.out);
+    assert.doesNotMatch(result.out, /已回退/);
+  }
 });
 
 test('网页改过面板端口后升级：按主进程监听验活，不因安装配置旧端口误回退', async () => {

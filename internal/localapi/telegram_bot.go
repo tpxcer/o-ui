@@ -45,8 +45,9 @@ type tgUpdate struct {
 }
 
 type tgButton struct {
-	Text string `json:"text"`
-	Data string `json:"callback_data"`
+	Text  string `json:"text"`
+	Data  string `json:"callback_data"`
+	Style string `json:"style,omitempty"`
 }
 
 // telegramRequest调用Bot API并解析result；与telegramCall一样不回传含令牌的网络错误原文。
@@ -183,16 +184,16 @@ func (rt *Runtime) handleTelegram(ctx context.Context, s telegramSettings, updat
 func (rt *Runtime) telegramMenu(lang string) [][]tgButton {
 	say := func(zh, en string) string { return i18n.Pick(lang, zh, en) }
 	return [][]tgButton{
-		{{say("📊 服务器状态", "📊 Status"), "st"}, {say("📈 流量排行", "📈 Traffic ranking"), "rk"}},
-		{{say("🟢 在线客户端", "🟢 Online clients"), "on"}, {say("⏳ 即将到期/耗尽", "⏳ Expiring / low quota"), "ds"}},
-		{{say("📋 入站列表", "📋 Inbounds"), "ib"}, {say("👤 客户端", "👤 Clients"), "cl:0"}},
-		{{say("⚡ 一键创建入站", "⚡ Quick create inbound"), "qc"}, {say("💾 立即备份", "💾 Back up now"), "bk"}},
-		{{say("🔄 重启 Xray", "🔄 Restart Xray"), "rx"}, {say("⬆️ 检测更新", "⬆️ Check for updates"), "up"}},
+		{{Text: say("📊 服务器状态", "📊 Status"), Data: "st"}, {Text: say("📈 流量排行", "📈 Traffic ranking"), Data: "rk"}},
+		{{Text: say("🟢 在线客户端", "🟢 Online clients"), Data: "on"}, {Text: say("⏳ 即将到期/耗尽", "⏳ Expiring / low quota"), Data: "ds"}},
+		{{Text: say("📋 入站列表", "📋 Inbounds"), Data: "ib"}, {Text: say("👤 客户端", "👤 Clients"), Data: "cl:0"}},
+		{{Text: say("⚡ 一键创建入站", "⚡ Quick create inbound"), Data: "qc"}, {Text: say("💾 立即备份", "💾 Back up now"), Data: "bk"}},
+		{{Text: say("🔄 重启 Xray", "🔄 Restart Xray"), Data: "rx"}, {Text: say("⬆️ 检测更新", "⬆️ Check for updates"), Data: "up"}},
 	}
 }
 
 func backButton(lang string) [][]tgButton {
-	return [][]tgButton{{{i18n.Pick(lang, "🏠 返回菜单", "🏠 Menu"), "m"}}}
+	return [][]tgButton{{{Text: i18n.Pick(lang, "🏠 返回菜单", "🏠 Menu"), Data: "m"}}}
 }
 
 // telegramData读取入站草稿与流量账本；只读，不需要rt.mu。
@@ -213,19 +214,28 @@ func (rt *Runtime) telegramData(ctx context.Context, live bool) (workspaceDraft,
 	now := time.Now()
 	collecting := live && running && candidate.StatsAddress != ""
 	var views map[string]*ipLimitClientView
-	if collecting && ledger.SampledAt != nil && now.Sub(*ledger.SampledAt) >= -5*time.Second && now.Sub(*ledger.SampledAt) <= 10*time.Second {
+	var sample ipSample
+	if collecting {
 		targets, gen, known := rt.activeIPLimitTargets(doc)
 		if !known {
 			targets = ipLimitTargetsFromDraft(draft)
 		}
-		sample := rt.iplimit.snapshotFor(gen, now)
-		if sample.state == "ready" && gen.running {
+		sample = rt.iplimit.snapshotFor(gen, now)
+		if sample.state == "ready" && gen.running && ledger.SampledAt != nil && now.Sub(*ledger.SampledAt) >= -5*time.Second && now.Sub(*ledger.SampledAt) <= 10*time.Second {
 			if record, _, err := readIPLimit(ctx, rt.state); err == nil {
 				views = ipLimitClients(sample.online, record, targets, known, now)
 			}
 		}
 	}
-	return draft, doc.Revision, telegramSnapshots(draft, ledger, views, running, collecting, now), nil
+	snapshots := telegramSnapshots(draft, ledger, views, running, collecting, now)
+	// 会话仍保留采样到的地址，超限只看同一份快照里未封禁的同时在线数。
+	for id, ips := range sample.online {
+		if entry, ok := snapshots[id]; ok {
+			entry.sampledIPs = ips
+			snapshots[id] = entry
+		}
+	}
+	return draft, doc.Revision, snapshots, nil
 }
 
 // 机器人查询只认活跃 IP，上下线通知仍用近期流量启动会话。
@@ -240,21 +250,67 @@ func telegramSnapshots(draft workspaceDraft, ledger traffic.Ledger, views map[st
 		seen := ledger.LastOnline[client.ID]
 		_, enabled := available[client.ID]
 		limit := clientLimit{Quota: quotaBytes(client.QuotaGB), ExpiresAt: client.ExpiresAt}
+		ips := telegramIPs{limit: client.IPLimit, unknown: collecting && views == nil}
+		if view := views[client.ID]; view != nil {
+			if view.Limit != nil {
+				ips.limit = *view.Limit
+			} else {
+				ips.limit = -1 // 无法确定当前核心实际生效的上限。
+			}
+			ips.count = view.activeIPCount()
+			for _, ban := range view.Banned {
+				if ips.limit > 0 && ban.ClientID == client.ID && !ban.Manual && ban.active(now) {
+					ips.autoBanned = true
+					break
+				}
+			}
+		}
 		traffic[client.ID] = trafficSnapshot{
 			up: count.Uplink, down: count.Downlink, lastOnline: seen,
 			recentTraffic: running && !seen.IsZero() && now.Sub(seen) <= 2*time.Minute,
-			online:        enabled && !blocked(limit, count, now) && views[client.ID].hasActiveIP(),
-			unknown:       collecting && views == nil,
+			online:        enabled && !blocked(limit, count, now) && ips.count > 0,
+			telegramIPs:   ips,
 		}
 	}
 	return traffic
 }
 
 type trafficSnapshot struct {
-	up, down        uint64
-	lastOnline      time.Time
-	online, unknown bool
-	recentTraffic   bool // 仅用于上下线通知的流量防抖。
+	telegramIPs
+	sampledIPs    []onlineIP
+	up, down      uint64
+	lastOnline    time.Time
+	online        bool
+	recentTraffic bool // 仅用于上下线通知的流量防抖。
+}
+
+type telegramIPs struct {
+	count, limit        int
+	unknown, autoBanned bool
+}
+
+func (ips telegramIPs) overLimit() bool {
+	return !ips.unknown && ips.limit > 0 && ips.count > ips.limit
+}
+
+func (ips telegramIPs) text(lang string) string {
+	count, limit := strconv.Itoa(ips.count), strconv.Itoa(ips.limit)
+	if ips.unknown {
+		count = "—"
+	}
+	if ips.limit == 0 {
+		limit = "∞"
+	} else if ips.limit < 0 {
+		limit = "—"
+	}
+	label := count + " / " + limit + i18n.Pick(lang, " 在线 IP", " online IPs")
+	if ips.overLimit() {
+		return "🔴 <b>" + label + i18n.Pick(lang, " · 超限", " · Over limit") + "</b>"
+	}
+	if ips.autoBanned {
+		return label + " · 🔴 <b>" + i18n.Pick(lang, "超限已封禁", "Banned for IP limit") + "</b>"
+	}
+	return label
 }
 
 func onlineUnknown(traffic map[string]trafficSnapshot) bool {
@@ -305,16 +361,22 @@ func (rt *Runtime) telegramStatus(ctx context.Context, lang string) string {
 		lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "📶 网卡总速度：🔼 %s/s · 🔽 %s/s", "📶 NIC speed: 🔼 %s/s · 🔽 %s/s"), humanBytes(uint64(*nic.Upload)), humanBytes(uint64(*nic.Download))))
 	}
 	if _, _, traffic, err := rt.telegramData(ctx, true); err == nil {
-		online := 0
+		online, over := 0, 0
 		for _, t := range traffic {
 			if t.online {
 				online++
+				if t.overLimit() {
+					over++
+				}
 			}
 		}
 		if onlineUnknown(traffic) {
 			lines = append(lines, i18n.Pick(lang, "🟠 在线状态暂不可用", "🟠 Online status unavailable"))
 		} else {
 			lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🟢 在线客户端：%d 个", "🟢 Online clients: %d"), online))
+			if over > 0 {
+				lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🔴 <b>IP 超限：%d 个客户端</b>", "🔴 <b>Over IP limit: %d clients</b>"), over))
+			}
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -376,8 +438,12 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 		}
 		lines := []string{say("🟢 <b>在线客户端</b>（有未封禁的在线 IP）", "🟢 <b>Online clients</b> (active, unblocked IPs)")}
 		for _, client := range draft.Clients {
-			if traffic[client.ID].online {
-				lines = append(lines, fmt.Sprintf("👤 <b>%s</b> · 📍 %s", html.EscapeString(client.Name), html.EscapeString(linkedNames(client))))
+			if t := traffic[client.ID]; t.online {
+				line := fmt.Sprintf("👤 <b>%s</b> · 📍 %s", html.EscapeString(client.Name), html.EscapeString(linkedNames(client)))
+				if t.overLimit() || t.autoBanned {
+					line += "\n" + t.text(lang)
+				}
+				lines = append(lines, line)
 			}
 		}
 		if len(lines) == 1 {
@@ -455,22 +521,14 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 		keyboard := [][]tgButton{}
 		for i := page * size; i < len(draft.Clients) && i < (page+1)*size; i++ {
 			client := draft.Clients[i]
-			mark := "⚪"
-			if !client.Enabled {
-				mark = "⛔"
-			} else if traffic[client.ID].unknown {
-				mark = "🟠"
-			} else if traffic[client.ID].online {
-				mark = "🟢"
-			}
-			keyboard = append(keyboard, []tgButton{{mark + " " + client.Name, "c:" + client.ID}})
+			keyboard = append(keyboard, []tgButton{clientListButton(client, traffic[client.ID], lang)})
 		}
 		nav := []tgButton{}
 		if page > 0 {
-			nav = append(nav, tgButton{say("⬅️ 上一页", "⬅️ Prev"), "cl:" + strconv.Itoa(page-1)})
+			nav = append(nav, tgButton{Text: say("⬅️ 上一页", "⬅️ Prev"), Data: "cl:" + strconv.Itoa(page-1)})
 		}
 		if (page+1)*size < len(draft.Clients) {
-			nav = append(nav, tgButton{say("下一页 ➡️", "Next ➡️"), "cl:" + strconv.Itoa(page+1)})
+			nav = append(nav, tgButton{Text: say("下一页 ➡️", "Next ➡️"), Data: "cl:" + strconv.Itoa(page+1)})
 		}
 		if len(nav) > 0 {
 			keyboard = append(keyboard, nav)
@@ -527,14 +585,14 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 		reply(say("🔗 <b>节点链接</b>（点击复制）\n", "🔗 <b>Node link</b> (tap to copy)\n")+"<code>"+html.EscapeString(connection.Link)+"</code>", backButton(lang))
 	case "qc":
 		reply(say("⚡ <b>一键创建入站</b>\n🎲 自动选端口、生成客户端，保存即生效\n🔐 TLS 类需要面板证书\n⚠️ 保存会重启 Xray，经本机节点的连接（包括 Telegram）会短暂断开", "⚡ <b>Quick create inbound</b>\n🎲 Port and client are generated, applied on save\n🔐 TLS types need the panel certificate\n⚠️ Saving restarts Xray; connections through this server (Telegram included) drop briefly"),
-			append([][]tgButton{{{"Hysteria2", "q:hy2"}, {"VLESS Reality Vision", "q:reality"}}, {{"VLESS XHTTP TLS", "q:xhttp-tls"}, {"VLESS XHTTP Reality", "q:xhttp-reality"}}}, backButton(lang)...))
+			append([][]tgButton{{{Text: "Hysteria2", Data: "q:hy2"}, {Text: "VLESS Reality Vision", Data: "q:reality"}}, {{Text: "VLESS XHTTP TLS", Data: "q:xhttp-tls"}, {Text: "VLESS XHTTP Reality", Data: "q:xhttp-reality"}}}, backButton(lang)...))
 	case "q":
 		name, clientID, result, err := rt.botQuickCreate(ctx, argument, lang)
 		if err != nil {
 			failed(say("创建失败：", "Create failed: "), err)
 			return
 		}
-		reply(say("✅ 已创建 ", "✅ Created ")+"<b>"+html.EscapeString(name)+"</b>\n"+appliedText(result, lang), append([][]tgButton{{{say("🔗 节点链接", "🔗 Node link"), "cn:" + clientID}}}, backButton(lang)...))
+		reply(say("✅ 已创建 ", "✅ Created ")+"<b>"+html.EscapeString(name)+"</b>\n"+appliedText(result, lang), append([][]tgButton{{{Text: say("🔗 节点链接", "🔗 Node link"), Data: "cn:" + clientID}}}, backButton(lang)...))
 	case "bk":
 		if !rt.backupMu.TryLock() {
 			reply(say("⏳ 备份正在进行，请稍后再试", "⏳ A backup is running; try again later"), backButton(lang))
@@ -553,17 +611,21 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 			failed(say("备份文件发送失败：", "Failed to send the backup file: "), err)
 		}
 	case "rx":
-		reply(say("🔄 <b>重启 Xray</b>\n⚠️ 按已保存配置重启，现有连接会短暂断开。确认重启？", "🔄 <b>Restart Xray</b>\n⚠️ Restarts with the saved configuration; existing connections drop briefly. Restart?"), [][]tgButton{{{say("✅ 确认重启", "✅ Restart"), "rxc"}, {say("✖️ 取消", "✖️ Cancel"), "m"}}})
+		reply(say("🔄 <b>重启 Xray</b>\n⚠️ 按已保存配置重启，现有连接会短暂断开。确认重启？", "🔄 <b>Restart Xray</b>\n⚠️ Restarts with the saved configuration; existing connections drop briefly. Restart?"), [][]tgButton{{{Text: say("✅ 确认重启", "✅ Restart"), Data: "rxc"}, {Text: say("✖️ 取消", "✖️ Cancel"), Data: "m"}}})
 	case "rxc":
 		rt.mu.Lock()
 		err := rt.applySaved(ctx)
-		status := rt.engine.Status()
+		status := rt.runtimeView(lang)
 		rt.mu.Unlock()
 		if err != nil {
 			failed(say("重启失败：", "Restart failed: "), err)
 			return
 		}
-		reply(fmt.Sprintf(say("✅ <b>Xray 已重启</b>\n📡 版本：%s\n📋 代理入站：%d 条", "✅ <b>Xray restarted</b>\n📡 Version: %s\n📋 Proxy inbounds: %d"), html.EscapeString(status.Version), status.Inbounds), backButton(lang))
+		if !status.Running {
+			reply(say("Xray 未运行，请检查有效入站和最近异常。", "Xray is stopped. Check active inbounds and the last incident."), backButton(lang))
+			return
+		}
+		reply(fmt.Sprintf(say("🔄 <b>Xray 已重启</b>\n📡 版本：%s\n📋 代理入站：%d 条", "🔄 <b>Xray restarted</b>\n📡 Version: %s\n📋 Proxy inbounds: %d"), html.EscapeString(status.Version), status.Inbounds)+"\n🔎 "+html.EscapeString(status.Check.summary(lang)), backButton(lang))
 	case "up", "upc":
 		current := html.EscapeString(installedVersion())
 		release, err := fetchLatestRelease(ctx)
@@ -582,7 +644,7 @@ func (rt *Runtime) telegramAction(ctx context.Context, s telegramSettings, chat,
 			return
 		}
 		if action == "up" {
-			reply(fmt.Sprintf(say("⬆️ 发现新版本 <b>%s</b>（当前 %s）\n⚠️ 升级期间面板与代理会短暂中断，要立即升级吗？", "⬆️ New version <b>%s</b> (current %s)\n⚠️ The panel and proxies drop briefly during the update. Update now?"), latest, current)+changes, [][]tgButton{{{say("🚀 立即升级", "🚀 Update now"), "upc"}, {say("✖️ 取消", "✖️ Cancel"), "m"}}})
+			reply(fmt.Sprintf(say("⬆️ 发现新版本 <b>%s</b>（当前 %s）\n⚠️ 升级期间面板与代理会短暂中断，要立即升级吗？", "⬆️ New version <b>%s</b> (current %s)\n⚠️ The panel and proxies drop briefly during the update. Update now?"), latest, current)+changes, [][]tgButton{{{Text: say("🚀 立即升级", "🚀 Update now"), Data: "upc"}, {Text: say("✖️ 取消", "✖️ Cancel"), Data: "m"}}})
 			return
 		}
 		if output, err := runUpgrade(ctx); err != nil {
@@ -614,6 +676,28 @@ func findClient(draft workspaceDraft, id string) (clientDraft, bool) {
 	return clientDraft{}, false
 }
 
+func clientListButton(client clientDraft, t trafficSnapshot, lang string) tgButton {
+	button := tgButton{Data: "c:" + client.ID}
+	mark := "⚪"
+	switch {
+	case !client.Enabled:
+		mark = "⛔"
+	case t.unknown:
+		mark = "🟠"
+	case t.overLimit():
+		button.Style = "danger"
+		button.Text = fmt.Sprintf(i18n.Pick(lang, "🔴 %s · IP 超限 %d/%d", "🔴 %s · Over IP limit %d/%d"), client.Name, t.count, t.limit)
+		return button
+	case t.online:
+		mark = "🟢"
+	}
+	button.Text = mark + " " + client.Name
+	if client.Enabled && t.autoBanned {
+		button.Text += i18n.Pick(lang, " · 🔴 超限已封禁", " · 🔴 Banned for IP limit")
+	}
+	return button
+}
+
 func clientDetail(client clientDraft, inbound string, t trafficSnapshot, lang string) string {
 	say := func(zh, en string) string { return i18n.Pick(lang, zh, en) }
 	state := say("⚪ 离线", "⚪ Offline")
@@ -642,15 +726,11 @@ func clientDetail(client clientDraft, inbound string, t trafficSnapshot, lang st
 	if !t.lastOnline.IsZero() {
 		last = t.lastOnline.Local().Format("2006-01-02 15:04")
 	}
-	limit := say("不限", "unlimited")
-	if client.IPLimit > 0 {
-		limit = strconv.Itoa(client.IPLimit)
-	}
 	return strings.Join([]string{
 		"👤 <b>" + html.EscapeString(client.Name) + "</b>", say("📍 入站：", "📍 Inbound: ") + html.EscapeString(inbound), say("🌐 状态：", "🌐 Status: ") + state,
 		fmt.Sprintf(say("📊 流量：<code>%s / %s</code>", "📊 Traffic: <code>%s / %s</code>"), humanBytes(t.up+t.down), quota),
 		fmt.Sprintf(say("🔼 上传：%s · 🔽 下载：%s", "🔼 Upload: %s · 🔽 Download: %s"), humanBytes(t.up), humanBytes(t.down)),
-		say("📅 到期：", "📅 Expiry: ") + expiry, say("🔙 最近上线：", "🔙 Last online: ") + last, say("🔢 IP 上限：", "🔢 IP limit: ") + limit,
+		say("📅 到期：", "📅 Expiry: ") + expiry, say("🔙 最近上线：", "🔙 Last online: ") + last, t.text(lang),
 	}, "\n")
 }
 
@@ -660,7 +740,7 @@ func clientButtons(client clientDraft, lang string) [][]tgButton {
 	if !client.Enabled {
 		toggle = say("✅ 启用", "✅ Enable")
 	}
-	return [][]tgButton{{{toggle, "ct:" + client.ID}, {say("🔗 节点链接", "🔗 Node link"), "cn:" + client.ID}}, {{say("👤 客户端列表", "👤 Clients"), "cl:0"}, {say("🏠 返回菜单", "🏠 Menu"), "m"}}}
+	return [][]tgButton{{{Text: toggle, Data: "ct:" + client.ID}, {Text: say("🔗 节点链接", "🔗 Node link"), Data: "cn:" + client.ID}}, {{Text: say("👤 客户端列表", "👤 Clients"), Data: "cl:0"}, {Text: say("🏠 返回菜单", "🏠 Menu"), Data: "m"}}}
 }
 
 // appliedText：保存会生成新的Xray进程，现有连接（包括经本机节点的Telegram）短暂断开后重连。

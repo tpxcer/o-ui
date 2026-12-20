@@ -272,8 +272,14 @@ func (rt *Runtime) telegramReport(ctx context.Context, now time.Time) string {
 	status := rt.engine.Status()
 	if status.Running {
 		lines = append(lines, say("📡 Xray：🟢 运行中 ", "📡 Xray: 🟢 running ")+html.EscapeString(status.Version))
+		if summary := rt.runtimeView(lang).Check.summary(lang); summary != "" {
+			lines = append(lines, "🔎 "+html.EscapeString(summary))
+		}
 	} else {
 		lines = append(lines, say("📡 Xray：🔴 已停止", "📡 Xray: 🔴 stopped"))
+	}
+	if f := rt.lastIncident; f != nil {
+		lines = append(lines, say("最近异常 ", "Last incident ")+f.At.Local().Format("2006-01-02 15:04")+" · "+html.EscapeString(f.message(lang)))
 	}
 	memory, disk := (*float64)(nil), (*float64)(nil)
 	if snapshot.Memory != nil {

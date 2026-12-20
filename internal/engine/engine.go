@@ -38,6 +38,14 @@ type Status struct {
 	StartedAt         *time.Time `json:"startedAt,omitempty"`
 	UnexpectedExit    bool       `json:"unexpectedExit,omitempty"`
 	ExitedAt          *time.Time `json:"exitedAt,omitempty"`
+	Exit              *ExitInfo  `json:"-"`
+}
+
+// 只传递进程退出状态，不转发核心输出。信号不能说明发送者或触发原因。
+type ExitInfo struct {
+	Supervisor bool
+	Code       int
+	Signal     int
 }
 
 type process struct {
@@ -49,6 +57,7 @@ type process struct {
 	lifetime *os.File
 	result   error
 	exited   time.Time
+	exit     ExitInfo
 }
 
 type Engine struct {
@@ -86,6 +95,8 @@ func (e *Engine) Status() Status {
 			s.UnexpectedExit = true
 			exited := e.process.exited
 			s.ExitedAt = &exited
+			exit := e.process.exit
+			s.Exit = &exit
 		default:
 			s.Running = true
 			started := e.process.started

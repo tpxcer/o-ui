@@ -1832,6 +1832,33 @@ cmd_install() {
   show_info "$shown"
 }
 
+# 只接受本次 systemd 启动的汇总。以服务用户读取有限长度的字段，不执行数据目录中的内容。
+report_xray_check() {
+  local file="$F_DATA/panel/runtime/startup-check" id line i=0
+  id=$(systemctl show o-ui -p InvocationID --value 2>/dev/null) || id=''
+  if [[ "$id" =~ ^[0-9a-f]{32}$ ]] && command -v timeout >/dev/null 2>&1; then
+    while [ "$i" -lt 45 ]; do
+      if [ -f "$file" ] && line=$(as_service timeout 2 head -c 256 "$file" 2>/dev/null) &&
+         [[ "$line" =~ ^$id\ (ready|missing|stopped|empty|failed|unknown)\ ([0-9]+)\ ([0-9]+)\ ((TCP|UDP)/[0-9]+(,(TCP|UDP)/[0-9]+)*)?$ ]]; then
+        local state=${BASH_REMATCH[1]} counts="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}" ports=${BASH_REMATCH[4]}
+        [ "$(systemctl show o-ui -p InvocationID --value 2>/dev/null)" = "$id" ] || break
+        case "$state" in
+          ready) info "Xray 启动自检通过，入站监听 $counts。" "Xray startup check passed, listeners $counts." ;;
+          stopped) info "Xray 原本未设置自动恢复，保持停止。" "Xray auto-resume was off, left stopped." ;;
+          empty) info "没有有效入站，Xray 保持停止。" "No active inbounds, Xray stays stopped." ;;
+          missing) warn "Xray 入站监听 $counts，缺少 $ports。完整结果见面板首页。" "Xray listeners $counts, missing $ports. See dashboard for full results." ;;
+          failed) warn "面板已更新，但 Xray 未恢复，请在首页查看停机原因。" "Panel updated, but Xray did not resume. Check the dashboard for the reason." ;;
+          unknown) break ;;
+        esac
+        return 0
+      fi
+      sleep 1
+      i=$((i + 1))
+    done
+  fi
+  warn "面板已更新，未能核实 Xray 入站监听，请查看面板首页。" "Panel updated, Xray listeners could not be verified. Check the dashboard."
+}
+
 cmd_update() {
   parse_pkg_opts "$@"
   require_installed
@@ -1870,6 +1897,7 @@ cmd_update() {
   conf_save
   [ "$OUI_RENEW" != timer ] || renew_timer_enable
   info "已更新到 $new；上一版本保留在 ${F_INSTALL#$R}.prev。" "Updated to $new; the previous version is kept in ${F_INSTALL#$R}.prev."
+  if [ -n "$was_active" ]; then report_xray_check; fi
 }
 
 cmd_uninstall() {

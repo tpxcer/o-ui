@@ -194,6 +194,11 @@ func (rt *Runtime) resumeCandidate(ctx context.Context, revision int64) (engine.
 	return rt.historyCandidate(ctx, revision, nil)
 }
 
+var (
+	errResumeCore = i18n.New("上次应用的精确官方核心缺失或校验失败，请先安装该版本", "The exact official core last applied is missing or failed verification; install that version first")
+	errResumeTLS  = i18n.New("历史TLS证书无效或已过期，拒绝恢复", "Historical TLS certificate is invalid or expired; refusing to resume")
+)
+
 func (rt *Runtime) historyCandidate(ctx context.Context, revision int64, restartAt *time.Time) (engine.Candidate, error) {
 	record, doc, err := rt.history(ctx)
 	c := record.Candidate
@@ -219,7 +224,7 @@ func (rt *Runtime) historyCandidate(ctx context.Context, revision int64, restart
 	}
 	c.Binary, err = rt.manager.Binary(c.Version)
 	if err != nil {
-		return c, i18n.New("上次应用的精确官方核心缺失或校验失败，请先安装该版本", "The exact official core last applied is missing or failed verification; install that version first")
+		return c, errResumeCore
 	}
 	full, _, err := rt.filtered(ctx, c, time.Now())
 	if err != nil {
@@ -258,7 +263,7 @@ func (rt *Runtime) historyCandidate(ctx context.Context, revision int64, restart
 				if dir != "" {
 					_ = os.RemoveAll(dir)
 				}
-				return c, i18n.New("历史TLS证书无效或已过期，拒绝恢复", "Historical TLS certificate is invalid or expired; refusing to resume")
+				return c, errResumeTLS
 			}
 		}
 	}
@@ -323,24 +328,63 @@ func (rt *Runtime) setAutoResume(ctx context.Context, resume bool) error {
 func (rt *Runtime) ResumeOnStart(ctx context.Context) (bool, error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	defer rt.writeStartupCheck()
+	if rt.engine.Status().Running {
+		return true, nil
+	}
 	if !rt.autoResume.resume {
+		rt.check = listenerCheck{State: "stopped"}
 		return false, nil
 	}
+	reason := "resume.history"
 	_, doc, err := rt.history(ctx)
 	var c engine.Candidate
 	if err == nil {
+		reason = "resume.config"
 		c, err = rt.historyCandidate(ctx, doc.Revision, nil)
+		switch err {
+		case errResumeCore:
+			reason = "resume.binary"
+		case errResumeTLS:
+			reason = "resume.tls"
+		}
 	}
 	if err == nil {
-		err = rt.apply(ctx, c)
+		reason = "resume.apply"
+		since := time.Now()
+		err = rt.applyCore(ctx, c)
+		if err != nil {
+			for _, entry := range rt.logs.Snapshot().Entries {
+				if entry.At.Before(since) {
+					continue
+				}
+				switch entry.Code {
+				case "core.port_busy":
+					reason = "resume.busy"
+				case "core.permission":
+					reason = "resume.permission"
+				case "xray.stats.failed":
+					reason = "resume.stats"
+				}
+			}
+		}
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return false, err
+		}
+		rt.recordIncident(runtimeIncident{Code: reason})
 		rt.logs.Add("xray.autoresume.failed")
 		rt.issue = i18n.Wrap("面板启动时自动恢复上次应用失败，核心保持停止：", "Auto-resume at startup failed; the core stays stopped: ", err).Error()
 		return false, err
 	}
-	rt.logs.Add("xray.autoresume.ok")
-	return rt.engine.Status().Running, nil
+	status := rt.engine.Status()
+	if status.Running {
+		rt.logs.Add("xray.autoresume.ok")
+	} else {
+		rt.observeExit(status)
+	}
+	return status.Running, nil
 }
 
 func registerRuntimeHistory(mux *http.ServeMux, rt *Runtime) {
@@ -406,7 +450,7 @@ func registerRuntimeHistory(mux *http.ServeMux, rt *Runtime) {
 				respond(w, code, map[string]string{"error": err.Error()})
 				return
 			}
-			respond(w, 200, rt.engine.Status())
+			respond(w, 200, rt.runtimeView(i18n.RequestLang(r)))
 		})
 	}
 }

@@ -602,6 +602,7 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	type notifyEvent struct {
 		clientID    string
 		target      ipLimitTarget
+		observed    int
 		keep, added []string
 	}
 	events := []notifyEvent{}
@@ -849,7 +850,8 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 				changed = true
 			}
 			if len(added) > 0 {
-				events = append(events, notifyEvent{clientID: clientID, target: target, keep: keep, added: added})
+				// 部分封禁可能失败，触发时的在线数不能由成功封禁数反推。
+				events = append(events, notifyEvent{clientID: clientID, target: target, observed: len(keep) + len(excess), keep: keep, added: added})
 			}
 		}
 	}
@@ -896,13 +898,13 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 		rt.logs.Add("iplimit.ban")
 		if now.Sub(l.notified[ev.clientID]) >= ipNotifyCooldown {
 			l.notified[ev.clientID] = now
-			notifyIPLimit(rt.state, rt, ev.target, ev.keep, ev.added)
+			notifyIPLimit(rt.state, rt, ev.target, ev.observed, ev.keep, ev.added)
 		}
 	}
 }
 
 // notifyIPLimit经Telegram（已启用时）发送超限提醒；同一客户端30分钟内只提醒一次。
-func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, keep, banned []string) {
+func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, observed int, keep, banned []string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -915,8 +917,9 @@ func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, keep, 
 		for _, endpoint := range target.Endpoints {
 			ports = append(ports, fmt.Sprintf("%d/%s", endpoint.Port, endpoint.Protocol))
 		}
-		text := fmt.Sprintf(i18n.Pick(lang, "🚫 <b>o-ui IP 上限</b>\n👤 客户端：<code>%s</code>（上限 %d）\n🔌 端口：%s\n⛔ 已封禁 10 分钟：%s\n✅ 保留：%s", "🚫 <b>o-ui IP limit</b>\n👤 Client: <code>%s</code> (limit %d)\n🔌 Ports: %s\n⛔ Banned for 10 minutes: %s\n✅ Kept: %s"),
-			html.EscapeString(target.Name), target.Limit, strings.Join(ports, ", "), html.EscapeString(strings.Join(banned, ", ")), html.EscapeString(strings.Join(keep, ", ")))
+		status := telegramIPs{count: observed, limit: target.Limit}
+		text := fmt.Sprintf(i18n.Pick(lang, "🚫 <b>o-ui IP 上限</b>\n👤 客户端：<code>%s</code>\n触发时：%s\n🔌 端口：%s\n⛔ 已封禁 10 分钟：%s\n✅ 保留：%s", "🚫 <b>o-ui IP limit</b>\n👤 Client: <code>%s</code>\nAt detection: %s\n🔌 Ports: %s\n⛔ Banned for 10 minutes: %s\n✅ Kept: %s"),
+			html.EscapeString(target.Name), status.text(lang), strings.Join(ports, ", "), html.EscapeString(strings.Join(banned, ", ")), html.EscapeString(strings.Join(keep, ", ")))
 		_, _ = telegramBroadcast(ctx, rt.telegramIdentity(s), text)
 	}()
 }
@@ -941,6 +944,7 @@ type ipLimitEndpointView struct {
 }
 
 type ipLimitClientView struct {
+	Limit     *int                   `json:"limit,omitempty"`
 	Online    []onlineIP             `json:"online"`
 	Banned    []ipBan                `json:"banned"`
 	Exempt    []ipBan                `json:"exempt"`
@@ -948,11 +952,15 @@ type ipLimitClientView struct {
 }
 
 // 与网页共用生效端口和共享封禁记录。到期但尚未撤下的规则仍按封禁处理。
-func (v *ipLimitClientView) hasActiveIP() bool {
+func (v *ipLimitClientView) activeIPCount() int {
 	if v == nil {
-		return false
+		return 0
 	}
+	seen := make(map[string]bool, len(v.Online))
 	for _, item := range v.Online {
+		if seen[item.IP] {
+			continue
+		}
 		covered := map[ipLimitEndpointView]bool{}
 		unknown := false
 		for _, ban := range v.Banned {
@@ -969,17 +977,20 @@ func (v *ipLimitClientView) hasActiveIP() bool {
 			continue
 		}
 		if len(covered) == 0 {
-			return true
+			seen[item.IP] = true
+			continue
 		}
 		if v.Endpoints != nil {
 			for _, endpoint := range *v.Endpoints {
+				endpoint.Protocol = strings.ToLower(endpoint.Protocol)
 				if !covered[endpoint] {
-					return true
+					seen[item.IP] = true
+					break
 				}
 			}
 		}
 	}
-	return false
+	return len(seen)
 }
 
 func ipLimitClients(online map[string][]onlineIP, record ipLimitRecord, targets map[string]ipLimitTarget, endpointsKnown bool, now time.Time) map[string]*ipLimitClientView {
@@ -1004,7 +1015,10 @@ func ipLimitClients(online map[string][]onlineIP, record ipLimitRecord, targets 
 	}
 	if endpointsKnown {
 		for id, entry := range clients {
-			target := targets[id]
+			target, ok := targets[id]
+			if ok {
+				entry.Limit = &target.Limit
+			}
 			endpoints := make([]ipLimitEndpointView, 0, len(target.Endpoints))
 			for _, ep := range target.Endpoints {
 				endpoints = append(endpoints, ipLimitEndpointView{Port: ep.Port, Protocol: ep.Protocol})
