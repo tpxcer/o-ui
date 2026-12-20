@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"independent-panel/internal/i18n"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -64,13 +65,27 @@ func (rt *Runtime) ledger(ctx context.Context) (traffic.Ledger, int64, error) {
 	return ledger, doc.Revision, nil
 }
 
-type boundedOutput struct{ bytes.Buffer }
+var (
+	errStatsQuery   = i18n.New("无法采集官方核心流量，未把失败当作零用量", "Cannot sample core traffic; the failure is not counted as zero usage")
+	errStatsTimeout = i18n.New("核心流量查询超时，未把失败当作零用量", "Core traffic query timed out; the failure is not counted as zero usage")
+	errStatsLarge   = i18n.New("统计响应过大", "Statistics response too large")
+	errStatsSave    = i18n.New("流量检查点保存失败", "Failed to save the traffic checkpoint")
+)
+
+// 不嵌入 bytes.Buffer，避免子进程输出通过 ReadFrom 绕过 Write 的大小检查。
+type boundedOutput struct {
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedOutput) Bytes() []byte { return b.buf.Bytes() }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 4<<20 {
-		return 0, i18n.New("统计响应过大", "Statistics response too large")
+	if b.buf.Len()+len(p) > 4<<20 {
+		b.overflow = true
+		return 0, errStatsLarge
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 
 func queryTraffic(ctx context.Context, c engine.Candidate) (map[string]traffic.Count, error) {
@@ -92,8 +107,19 @@ func queryTrafficData(ctx context.Context, c engine.Candidate) ([]byte, error) {
 	command.Env = []string{"PATH=/usr/bin:/bin"}
 	var output boundedOutput
 	command.Stdout = &output
-	if command.Run() != nil {
-		return nil, i18n.New("无法采集官方核心流量，未把失败当作零用量", "Cannot sample core traffic; the failure is not counted as zero usage")
+	err := command.Run()
+	if output.overflow {
+		return nil, errStatsLarge
+	}
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, errStatsTimeout
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return nil, errStatsQuery
+		}
+		return nil, i18n.New("无法执行核心流量查询", "Cannot run the core traffic query")
 	}
 	return output.Bytes(), nil
 }
@@ -138,7 +164,7 @@ func (rt *Runtime) checkpoint(ctx context.Context, c engine.Candidate, started t
 		return err
 	}
 	if _, err = rt.state.SaveDocument(ctx, "traffic", revision, data); err != nil {
-		return i18n.New("流量检查点保存失败", "Failed to save the traffic checkpoint")
+		return errStatsSave
 	}
 	rt.business.observe(epoch, counts, ledger.Totals, now)
 	return nil
@@ -389,15 +415,72 @@ func (rt *Runtime) guard(ctx context.Context) error {
 		return nil
 	}
 	if err := rt.checkpointCurrent(ctx); err != nil {
+		if ctx.Err() == nil && err != errStatsQuery && err != errStatsTimeout {
+			if err == errStatsSave {
+				log.Print("xray.guard: checkpoint_save_failed")
+			} else {
+				log.Print("xray.guard: checkpoint_invalid")
+			}
+		}
 		return err
 	}
-	return rt.enforce(ctx, c, time.Now())
+	err := rt.enforce(ctx, c, time.Now())
+	if err != nil && ctx.Err() == nil {
+		log.Print("xray.guard: limit_enforcement_failed")
+	}
+	return err
+}
+
+// 仅给运行中同一实例的非重置查询一次重试机会。等下一轮时不持锁，
+// 不写零值，不改累计基线。已触发的限制、损坏的策略和账本仍立即处理。
+func (rt *Runtime) guardTick(ctx context.Context, retryFor *time.Time) error {
+	previous := *retryFor
+	*retryFor = time.Time{}
+	err := rt.guard(ctx)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err == nil && !previous.IsZero() {
+		if started := rt.engine.Status().StartedAt; started != nil && started.Equal(previous) {
+			log.Print("xray.guard: stats_recovered")
+		}
+	}
+	if err != errStatsQuery && err != errStatsTimeout {
+		return err
+	}
+	reason := "stats_query_failed"
+	if err == errStatsTimeout {
+		reason = "stats_query_timeout"
+	}
+	started := rt.engine.Status().StartedAt
+	c, running := rt.engine.Current()
+	if !running || started == nil || started.Equal(previous) {
+		log.Printf("xray.guard: %s stopping", reason)
+		return err
+	}
+	_, changed, checkErr := rt.filtered(ctx, c, time.Now())
+	if ctx.Err() != nil {
+		// 关闭流程会用独立上下文做最后一次采集，不能误清自动恢复标记。
+		return nil
+	}
+	if checkErr != nil {
+		log.Print("xray.guard: policy_or_ledger_invalid")
+		return checkErr
+	}
+	if changed {
+		log.Printf("xray.guard: %s limit_due", reason)
+		return err
+	}
+	*retryFor = *started
+	log.Printf("xray.guard: %s retry_next_sample", reason)
+	return nil
 }
 
 func (rt *Runtime) watch(ctx context.Context) {
 	defer close(rt.done)
 	ticker := time.NewTicker(trafficInterval)
 	defer ticker.Stop()
+	var retryFor time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -405,7 +488,7 @@ func (rt *Runtime) watch(ctx context.Context) {
 		case <-ticker.C:
 			rt.mu.Lock()
 			if ctx.Err() == nil {
-				if err := rt.guard(ctx); err != nil {
+				if err := rt.guardTick(ctx, &retryFor); err != nil {
 					_ = rt.engine.Stop()
 					_ = rt.markStopped(context.Background(), true)
 					rt.issue = i18n.T(err.Error()+"；为避免未受控访问，独立核心已停止，已存用量保留", i18n.Translate(err.Error(), "en")+"; to avoid uncontrolled access the core was stopped and saved usage kept")
