@@ -59,6 +59,7 @@ func handler(manager *core.Manager, state *store.Store, dist string, hosts []str
 	registerPublicInfo(mux, rt)
 	registerPanelVersion(mux)
 	registerSubscriptionSettings(mux, state)
+	registerIPLimitSettings(mux, state)
 	registerWarp(mux, state)
 	registerTelegram(mux, rt, state)
 	registerIPLimit(mux, rt)

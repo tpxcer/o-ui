@@ -103,6 +103,7 @@ func TestOfficialOnlineIPLimit(t *testing.T) {
 			draft.Inbounds[0].Preset, draft.Inbounds[0].Port, draft.Inbounds[0].Listen, draft.Inbounds[0].ShareHost = preset, port, sources[0], sources[0]
 			draft.Inbounds[0].Connection = &connectionDraft{ServerName: "runtime-qa.test", Target: strings.TrimPrefix(target.URL, "https://"), UsePanelCertificate: preset == "hy2"}
 			draft.Clients[0].IPLimit = 1
+			setImmediateIPLimit(t, rt)
 			workspace, _ := json.Marshal(draft)
 			request("PUT", "/api/workspace", store.Document{Data: workspace}, 200)
 			settings := map[string]any{"freedomStrategy": "AsIs", "routingStrategy": "AsIs", "probeURL": "https://example.test/", "statistics": true, "logLevel": "warning", "accessLog": false, "dnsLog": false, "rules": "[]",

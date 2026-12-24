@@ -223,7 +223,7 @@ func (rt *Runtime) telegramData(ctx context.Context, live bool) (workspaceDraft,
 		sample = rt.iplimit.snapshotFor(gen, now)
 		if sample.state == "ready" && gen.running && ledger.SampledAt != nil && now.Sub(*ledger.SampledAt) >= -5*time.Second && now.Sub(*ledger.SampledAt) <= 10*time.Second {
 			if record, _, err := readIPLimit(ctx, rt.state); err == nil {
-				views = ipLimitClients(sample.online, record, targets, known, now)
+				views = ipLimitClients(sample, record, targets, known, now)
 			}
 		}
 	}
@@ -258,6 +258,7 @@ func telegramSnapshots(draft workspaceDraft, ledger traffic.Ledger, views map[st
 				ips.limit = -1 // 无法确定当前核心实际生效的上限。
 			}
 			ips.count = view.activeIPCount()
+			ips.inGrace = view.GraceUntil != nil && ips.overLimit()
 			for _, ban := range view.Banned {
 				if ips.limit > 0 && ban.ClientID == client.ID && !ban.Manual && ban.active(now) {
 					ips.autoBanned = true
@@ -285,8 +286,8 @@ type trafficSnapshot struct {
 }
 
 type telegramIPs struct {
-	count, limit        int
-	unknown, autoBanned bool
+	count, limit                 int
+	unknown, autoBanned, inGrace bool
 }
 
 func (ips telegramIPs) overLimit() bool {
@@ -304,6 +305,9 @@ func (ips telegramIPs) text(lang string) string {
 		limit = "—"
 	}
 	label := count + " / " + limit + i18n.Pick(lang, " 在线 IP", " online IPs")
+	if ips.inGrace {
+		return "🟡 " + label + i18n.Pick(lang, " · 宽限中", " · Grace period")
+	}
 	if ips.overLimit() {
 		return "🔴 <b>" + label + i18n.Pick(lang, " · 超限", " · Over limit") + "</b>"
 	}
@@ -361,11 +365,13 @@ func (rt *Runtime) telegramStatus(ctx context.Context, lang string) string {
 		lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "📶 网卡总速度：🔼 %s/s · 🔽 %s/s", "📶 NIC speed: 🔼 %s/s · 🔽 %s/s"), humanBytes(uint64(*nic.Upload)), humanBytes(uint64(*nic.Download))))
 	}
 	if _, _, traffic, err := rt.telegramData(ctx, true); err == nil {
-		online, over := 0, 0
+		online, over, grace := 0, 0, 0
 		for _, t := range traffic {
 			if t.online {
 				online++
-				if t.overLimit() {
+				if t.inGrace {
+					grace++
+				} else if t.overLimit() {
 					over++
 				}
 			}
@@ -374,6 +380,9 @@ func (rt *Runtime) telegramStatus(ctx context.Context, lang string) string {
 			lines = append(lines, i18n.Pick(lang, "🟠 在线状态暂不可用", "🟠 Online status unavailable"))
 		} else {
 			lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🟢 在线客户端：%d 个", "🟢 Online clients: %d"), online))
+			if grace > 0 {
+				lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🟡 IP 宽限中：%d 个客户端", "🟡 IP grace period: %d clients"), grace))
+			}
 			if over > 0 {
 				lines = append(lines, fmt.Sprintf(i18n.Pick(lang, "🔴 <b>IP 超限：%d 个客户端</b>", "🔴 <b>Over IP limit: %d clients</b>"), over))
 			}
@@ -684,6 +693,9 @@ func clientListButton(client clientDraft, t trafficSnapshot, lang string) tgButt
 		mark = "⛔"
 	case t.unknown:
 		mark = "🟠"
+	case t.inGrace:
+		button.Text = fmt.Sprintf(i18n.Pick(lang, "🟡 %s · 宽限中 %d/%d", "🟡 %s · Grace period %d/%d"), client.Name, t.count, t.limit)
+		return button
 	case t.overLimit():
 		button.Style = "danger"
 		button.Text = fmt.Sprintf(i18n.Pick(lang, "🔴 %s · IP 超限 %d/%d", "🔴 %s · Over IP limit %d/%d"), client.Name, t.count, t.limit)

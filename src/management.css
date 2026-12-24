@@ -34,6 +34,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent-bg); wi
 .text-button:hover { background: var(--active); }
 .text-button.is-over-limit, .table-secondary[data-ip-banned] { color: var(--danger); }
 .text-button.is-over-limit { font-weight: 700; }
+.text-button.is-ip-grace, .ip-limit-card .warning-text { color: var(--warning); font-weight: 600; }
 .workspace-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap; margin-bottom: 10px; }
 .workspace-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 14px; }
 .workspace-summary > span { display: inline-flex; align-items: baseline; gap: 8px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }

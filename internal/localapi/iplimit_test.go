@@ -78,6 +78,7 @@ func TestIPLimitNoticeUsesObservedCountOnPartialBan(t *testing.T) {
 	calls := botFixture(t)
 	state, rt, _, _ := subscriptionFixture(t)
 	saveBotSettings(t, rt)
+	setImmediateIPLimit(t, rt)
 	ctx := context.Background()
 	doc, err := state.ReadDocument(ctx, "workspace")
 	if err != nil {
@@ -107,13 +108,14 @@ func TestIPLimitNoticeUsesObservedCountOnPartialBan(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	text, _ := lastReply(t, calls())
-	if !strings.Contains(text, "🔴 <b>3 / 1 在线 IP · 超限</b>") || !strings.Contains(text, "已封禁 10 分钟：192.0.2.1") || strings.Contains(text, "192.0.2.2") {
+	if !strings.Contains(text, "🔴 <b>3 / 1 在线 IP · 超限</b>") || !strings.Contains(text, "已封禁 1 分钟：192.0.2.1") || strings.Contains(text, "192.0.2.2") {
 		t.Fatal("应保留决策时在线数，封禁列表只显示成功执行的地址", text)
 	}
 }
 
 func TestIPLimitTickBansUnbansAndRebuilds(t *testing.T) {
 	s, rt, handler, cookie := subscriptionFixture(t)
+	setImmediateIPLimit(t, rt)
 	ctx := context.Background()
 	var mu sync.Mutex
 	calls, helperMissing, sampleErr := []string{}, false, false
@@ -161,7 +163,7 @@ func TestIPLimitTickBansUnbansAndRebuilds(t *testing.T) {
 	if got := take(); !reflect.DeepEqual(got, []string{"ban 203.0.113.1 18443 tcp"}) {
 		t.Fatal("earliest connected IP should be banned while newest IP is kept", got)
 	}
-	if bans := record().Bans; len(bans) != 1 || bans[0].IP != "203.0.113.1" || !bans[0].Until.Equal(t1.Add(ipBanDuration)) {
+	if bans := record().Bans; len(bans) != 1 || bans[0].IP != "203.0.113.1" || !bans[0].Until.Equal(t1.Add(time.Minute)) {
 		t.Fatal("ban record", bans)
 	}
 	rt.ipLimitTick(ctx, t1.Add(10*time.Second))
@@ -230,14 +232,14 @@ func TestIPLimitTickBansUnbansAndRebuilds(t *testing.T) {
 	if got := take(); len(got) != 0 || len(record().Bans) != 1 {
 		t.Fatal("transient sampling failure must not lift active auto-ban", got, record().Bans)
 	}
-	// 新IP离线后，未满10分钟也自动提前解除封禁。
+	// 新IP离线后，未到期也自动提前解除封禁。
 	delete(online, "client-client-one")
 	rt.ipLimitTick(ctx, t1.Add(50*time.Second))
 	if view := call("GET", "/api/runtime/iplimit", "", 200); view["sampleState"] != "ready" || len(view["clients"].(map[string]any)) != 0 {
 		t.Fatal("an empty successful sample must clear the failure")
 	}
 	if got := take(); !reflect.DeepEqual(got, []string{"unban 203.0.113.1 18443 tcp"}) || len(record().Bans) != 0 {
-		t.Fatal("new IP going offline should automatically lift the 10-minute ban", got, record().Bans)
+		t.Fatal("new IP going offline should automatically lift the automatic ban", got, record().Bans)
 	}
 	// 旧IP解封后重新连接，再有更新的IP接入：旧IP被封，新IP持续在线满10分钟后到期自动解封。
 	t2 := t1.Add(2 * time.Minute)
@@ -479,6 +481,7 @@ func TestManualIPBanSaveFailureRestoresRule(t *testing.T) {
 
 func TestAutoBanRollbackDedupeManualPreservationAndNonBlockingView(t *testing.T) {
 	s, rt, handler, cookie := subscriptionFixture(t)
+	setImmediateIPLimit(t, rt)
 	ctx := context.Background()
 	previousBan, previousSample := runIPBan, sampleOnlineIPs
 	t.Cleanup(func() { runIPBan, sampleOnlineIPs = previousBan, previousSample })
@@ -577,7 +580,7 @@ func TestAutoBanRollbackDedupeManualPreservationAndNonBlockingView(t *testing.T)
 	}
 
 	// 1b. 旧IP正常离线后短时间内重新连接，应作为最新连接保留，封禁之前已在线的IP；
-	// 且自动封禁10分钟到期时，若旧IP仅残留封禁前的半开连接（无新连接时间），当轮不立即重封。
+	// 且自动封禁到期时，若旧IP仅残留封禁前的半开连接（无新连接时间），当轮不立即重封。
 	doc, _ = s.ReadDocument(ctx, "workspace")
 	_ = json.Unmarshal(doc.Data, &draft)
 	draft.Clients[0].InboundIDs = []string{draft.Inbounds[0].ID}

@@ -277,7 +277,7 @@ func TestTelegramLiveStatusUsesUnblockedIPs(t *testing.T) {
 	online := map[string][]onlineIP{"shared": {{IP: ip}}}
 	ban := ipBan{IP: ip, Port: 8443, Protocol: "tcp", ClientID: "idle", Until: now.Add(-time.Minute)}
 	check := func(bans []ipBan, known bool) trafficSnapshot {
-		views := ipLimitClients(online, ipLimitRecord{Bans: bans}, ipLimitTargetsFromDraft(draft), known, now)
+		views := ipLimitClients(ipSample{online: online}, ipLimitRecord{Bans: bans}, ipLimitTargetsFromDraft(draft), known, now)
 		status := telegramSnapshots(draft, ledger, views, true, true, now)
 		if status["idle"].online || !status["idle"].recentTraffic || status["shared"].recentTraffic || onlineUnknown(status) {
 			t.Fatal("notification traffic and current IP status must be independent")
@@ -314,7 +314,7 @@ func TestTelegramIPLimitDisplay(t *testing.T) {
 		target := targets[client.ID]
 		target.Limit = limit
 		targets[client.ID] = target
-		views := ipLimitClients(online, ipLimitRecord{Bans: bans}, targets, true, now)
+		views := ipLimitClients(ipSample{online: online}, ipLimitRecord{Bans: bans}, targets, true, now)
 		return telegramSnapshots(draft, traffic.Empty(), views, true, true, now)[client.ID]
 	}
 	over := status(2)
@@ -331,6 +331,12 @@ func TestTelegramIPLimitDisplay(t *testing.T) {
 	}
 	if keyboard := send(over); !strings.Contains(keyboard, `"style":"danger"`) || !strings.Contains(keyboard, `"callback_data":"c:one"`) || !strings.Contains(keyboard, "IP 超限 3/2") {
 		t.Fatal(keyboard)
+	}
+	grace := ipGraceWindow{}.observe(now, 2, 0, 30)
+	views := ipLimitClients(ipSample{online: online, grace: map[string]ipGraceWindow{"one": grace}}, ipLimitRecord{}, targets, true, now)
+	waiting := telegramSnapshots(draft, traffic.Empty(), views, true, true, now)[client.ID]
+	if !strings.Contains(waiting.text("zh"), "🟡 3 / 2 在线 IP · 宽限中") || !strings.Contains(waiting.text("en"), "Grace period") || strings.Contains(send(waiting), "danger") {
+		t.Fatal("宽限期内只用黄色提示，不能标为已封禁")
 	}
 	ban := ipBan{ClientID: client.ID, IP: "192.0.2.1", Port: 8443, Protocol: "tcp", Until: now.Add(time.Minute)}
 	applied := status(2, ban)

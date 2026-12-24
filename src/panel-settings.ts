@@ -18,11 +18,12 @@ export interface PanelTLSStatus {
   data: { certificateFile: string; keyFile: string } | null;
 }
 type Tab = 'general' | 'security' | 'subscription' | 'telegram';
-interface Values { general: GeneralForm; plan: Record<string, string>; language: string; subscription: SubscriptionForm; telegram: TelegramForm }
+interface IPLimitSettings { revision: number; data: { graceSeconds: number } }
+interface Values { general: GeneralForm; ipGraceSeconds: string; plan: Record<string, string>; language: string; subscription: SubscriptionForm; telegram: TelegramForm }
 type Section = keyof Values;
 // 表单字段所属分区；账号表单与两步验证不在其中，它们是即时操作。
 const sections: Record<string, Section> = {
-  listenIP: 'general', domain: 'general', port: 'general', path: 'general', sessionMinutes: 'general', certificateFile: 'general', keyFile: 'general',
+  ipGraceSeconds: 'ipGraceSeconds', listenIP: 'general', domain: 'general', port: 'general', path: 'general', sessionMinutes: 'general', certificateFile: 'general', keyFile: 'general',
   planMode: 'plan', node: 'plan', name: 'plan', resources: 'plan', quotaGB: 'plan', resetDay: 'plan', billing: 'plan', interfaces: 'plan', usedGB: 'plan', providerURL: 'plan', providerVEID: 'plan', providerKey: 'plan',
   language: 'language', enabled: 'subscription', title: 'subscription', updateHours: 'subscription', showInfo: 'subscription', remarkClientName: 'subscription',
   clashEnabled: 'subscription', jsonEnabled: 'subscription', jsonFragment: 'subscription', fragmentPackets: 'subscription', fragmentLength: 'subscription', fragmentInterval: 'subscription',
@@ -35,6 +36,7 @@ const copy = (values: Values): Values => JSON.parse(JSON.stringify(values));
 // 整页共用一个“保存”；表单值保存在draft中，重绘不丢未保存的修改。
 export function initPanelSettings(root: HTMLElement, persistent: boolean): { render: () => void; clearPassword: () => void } {
   let general: GeneralStatus | null = null, plan: PlanStatus | null = null, subscription: SubscriptionStatus | null = null, telegram: TelegramStatus | null = null;
+  let ipLimit: IPLimitSettings | null = null;
   let interfaces: string[] = [], username = '', twoFactor = false;
   let loading = false, saving = false, reloadRequired = false, error = '', note = '', tab: Tab = 'general';
   let baseline: Values | null = null, draft: Values | null = null;
@@ -47,9 +49,9 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
   });
   window.addEventListener('panel-session-expired', () => { stopVisualSync(); if (dialog.open) dialog.close(); });
 
-  const saved = (): Values => ({ general: generalForm(general!), plan: planForm(plan), language: lang, subscription: subscriptionForm(subscription!.data), telegram: telegramForm(telegram!.data) });
+  const saved = (): Values => ({ general: generalForm(general!), ipGraceSeconds: String(ipLimit!.data.graceSeconds), plan: planForm(plan), language: lang, subscription: subscriptionForm(subscription!.data), telegram: telegramForm(telegram!.data) });
   const changed = (key: Section) => Boolean(draft && baseline) && JSON.stringify(draft![key]) !== JSON.stringify(baseline![key]);
-  const dirty = () => (['general', 'plan', 'language', 'subscription', 'telegram'] as Section[]).some(changed);
+  const dirty = () => (['general', 'ipGraceSeconds', 'plan', 'language', 'subscription', 'telegram'] as Section[]).some(changed);
 
   function status(): void {
     const save = root.querySelector<HTMLButtonElement>('#settings-save');
@@ -62,7 +64,7 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
     if (message) message.textContent = loading ? t('正在读取…', 'Reading…') : note;
   }
 
-  function generalTab(v: GeneralForm, language: string): string {
+  function generalTab(v: GeneralForm, language: string, ipGraceSeconds: string): string {
     const names = general?.tls.active ? general.tls.serverNames.join(', ') : '';
     const pending = general && (general.access.pending || general.tls.pending) ? t('（有已保存但未生效的设置，重启面板后生效）', ' (saved settings are waiting for a panel restart)') : '';
     return `<form id="settings-general" novalidate>${settingSection(t('常规', 'General') + pending, [
@@ -71,6 +73,7 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
       settingRow(t('面板监听端口', 'Listen port'), t('1024–65535，须未被占用', '1024–65535; must be unused'), textControl('port', v.port, t('面板监听端口', 'Listen port'), 'type="number" min="1024" max="65535" inputmode="numeric"')),
       settingRow(t('面板访问路径', 'URI path'), t("以 '/' 开头和结尾，如 /abc123/；/ 为根路径", "Begins and ends with '/', e.g. /abc123/; / is the root"), textControl('path', v.path, t('面板访问路径', 'URI path'), 'maxlength="66"')),
       settingRow(t('会话时长', 'Session duration'), t('保持登录的时长（分钟），对之后的登录生效', 'How long you stay signed in (minutes); applies to new sign-ins'), textControl('sessionMinutes', v.sessionMinutes, t('会话时长', 'Session duration'), 'type="number" min="5" max="43200" inputmode="numeric"')),
+      settingRow(t('IP 超限宽限期（秒）', 'IP limit grace period (seconds)'), t('所有客户端共用，默认 30 秒。每 10 秒检查一次，宽限期内恢复正常就不封禁。填 0 则立即判定。', 'Applies to all clients. Default 30 seconds. Checked every 10 seconds. No ban if the count recovers in time. Set 0 to skip the wait.'), textControl('ipGraceSeconds', ipGraceSeconds, t('IP 超限宽限期（秒）', 'IP limit grace period (seconds)'), 'type="number" min="0" max="3600" step="1" inputmode="numeric" required')),
       settingRow(t('语言', 'Language'), '', selectControl('language', language, (Object.keys(languageNames) as Lang[]).map(code => [code, languageNames[code]]), t('语言', 'Language'))),
       settingRow(t('背景字符波与小宠物', 'Backdrop wave & pets'), t('仅保存在当前浏览器并立即生效，不影响服务器配置', 'Saved in this browser only and applied immediately; does not change server settings'), selectControl('prismVisualMode', getPrismVisualMode(), [['full', t('开启（水纹与互动）', 'On (ripples & pets)')], ['static', t('仅静态展示', 'Static only')], ['off', t('关闭', 'Off')]], t('背景字符波与小宠物', 'Backdrop wave & pets'))),
     ].join(''))}${settingSection(t('证书', 'Certificates'), [
@@ -148,13 +151,13 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
 
   const tabs: [Tab, string][] = [['general', t('常规', 'General')], ['security', t('安全', 'Security')], ['subscription', t('订阅', 'Subscription')], ['telegram', 'Telegram']];
   function paint(): void {
-    const v = draft ?? { general: { listenIP: '', domain: '', port: '', path: '/', sessionMinutes: '720', certificateFile: '', keyFile: '' }, plan: planForm(null), language: lang, subscription: { enabled: true, title: 'o-ui', updateHours: '12', showInfo: true, remarkClientName: true, clashEnabled: true, jsonEnabled: true, jsonFragment: false, fragmentPackets: 'tlshello', fragmentLength: '100-200', fragmentInterval: '10-20', jsonDirectIP: '', jsonDirectDomain: '' }, telegram: telegramForm({ enabled: false, chatIds: '', reportTime: '', notifyLogin: false, cpuThreshold: 0, backupEnabled: false, tokenSet: false, backupPasswordSet: false }) };
+    const v = draft ?? { ipGraceSeconds: '30', general: { listenIP: '', domain: '', port: '', path: '/', sessionMinutes: '720', certificateFile: '', keyFile: '' }, plan: planForm(null), language: lang, subscription: { enabled: true, title: 'o-ui', updateHours: '12', showInfo: true, remarkClientName: true, clashEnabled: true, jsonEnabled: true, jsonFragment: false, fragmentPackets: 'tlshello', fragmentLength: '100-200', fragmentInterval: '10-20', jsonDirectIP: '', jsonDirectDomain: '' }, telegram: telegramForm({ enabled: false, chatIds: '', reportTime: '', notifyLogin: false, cpuThreshold: 0, backupEnabled: false, tokenSet: false, backupPasswordSet: false }) };
     root.innerHTML = `<header class="page-heading"><div><h1 class="page-title" tabindex="-1">${t('面板设置', 'Panel settings')}</h1></div></header>
       ${settingsToolbar(`<button type="button" class="primary-button" id="settings-save" disabled>${t('保存', 'Save')}</button><button type="button" class="secondary-button" id="settings-reload">${t('重新读取', 'Reload')}</button><button type="button" class="danger-button" id="panel-restart">${t('重启面板', 'Restart panel')}</button>`, t('此处的修改需要保存，重启面板后生效', 'Every change made here needs to be saved. Restart the panel to apply changes.'))}
       <p class="form-error settings-feedback" id="settings-error" role="alert" tabindex="-1" ${error ? '' : 'hidden'}>${esc(error)}</p><p class="core-message settings-feedback" id="settings-note" role="status">${esc(note)}</p>
       <section class="card xray-settings-card"><div class="xray-settings-tabs" role="tablist" aria-label="${t('面板设置分类', 'Panel setting categories')}">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${id === tab}" data-settings-tab="${id}">${label}</button>`).join('')}</div>
       ${!persistent ? `<p class="form-hint">${t('离线演示不读取或保存设置，请使用面板服务。', 'The offline demo does not read or save settings; use the running panel.')}</p>` : ''}
-      <div role="tabpanel" data-settings-panel="general" ${tab === 'general' ? '' : 'hidden'}>${generalTab(v.general, v.language)}</div>
+      <div role="tabpanel" data-settings-panel="general" ${tab === 'general' ? '' : 'hidden'}>${generalTab(v.general, v.language, v.ipGraceSeconds)}</div>
       <div role="tabpanel" data-settings-panel="security" ${tab === 'security' ? '' : 'hidden'}>${securityTab()}</div>
       <div role="tabpanel" data-settings-panel="subscription" ${tab === 'subscription' ? '' : 'hidden'}>${subscriptionTab(v.subscription)}</div>
       <div role="tabpanel" data-settings-panel="telegram" ${tab === 'telegram' ? '' : 'hidden'}>${telegramTab(v.telegram)}</div></section>`;
@@ -173,7 +176,7 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
     const section = sections[target.name];
     if (!draft || !section || !target.closest?.('#settings-general, #settings-subscription, #settings-telegram')) return;
     const value = target.type === 'checkbox' ? target.checked : target.value;
-    if (section === 'language') draft.language = String(value);
+    if (section === 'language' || section === 'ipGraceSeconds') draft[section] = String(value);
     else (draft[section] as unknown as Record<string, string | boolean>)[target.name] = value;
     // 切换套餐方式时只换下面的设置行，其它输入不受影响。
     if (target.name === 'planMode') { const fields = root.querySelector('[data-plan-fields]'); if (fields) fields.innerHTML = planFields(draft.plan, plan, interfaces); }
@@ -218,10 +221,11 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
   }
 
   async function save(): Promise<void> {
-    if (saving || loading || reloadRequired || !draft || !baseline || !general || !plan || !subscription || !telegram) return;
+    if (saving || loading || reloadRequired || !draft || !baseline || !general || !ipLimit || !plan || !subscription || !telegram) return;
     const now = copy(draft);
     let generalBody: ReturnType<typeof generalRequest> | null = null, planBody: ReturnType<typeof parsePlanForm> | null = null, subscriptionBody: ReturnType<typeof subscriptionRequest> | null = null, telegramBody: ReturnType<typeof telegramRequest> | null = null;
     try {
+      if (changed('ipGraceSeconds') && (!/^\d+$/.test(now.ipGraceSeconds) || Number(now.ipGraceSeconds) > 3600)) throw new Error(t('IP 超限宽限期须为 0 至 3600 的整数秒', 'IP limit grace period must be a whole number of seconds from 0 to 3600'));
       if (changed('general')) generalBody = generalRequest(now.general, general);
       if (changed('plan')) planBody = parsePlanForm(now.plan);
       if (changed('subscription')) subscriptionBody = subscriptionRequest(now.subscription);
@@ -232,6 +236,10 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
     try {
       // 每个分区保存成功即更新基线，后续分区失败时不会重复提交已保存的部分。
       if (generalBody) { general = await api<GeneralStatus>('panel/general', jsonBody('PUT', generalBody.body)); baseline.general = now.general; }
+      if (now.ipGraceSeconds !== baseline.ipGraceSeconds) {
+        ipLimit = await api<IPLimitSettings>('panel/iplimit', jsonBody('PUT', { revision: ipLimit.revision, data: { graceSeconds: Number(now.ipGraceSeconds) } }));
+        baseline.ipGraceSeconds = now.ipGraceSeconds;
+      }
       if (planBody) {
         plan = await api<PlanStatus>('system/plan', jsonBody('PUT', { revision: plan.revision, data: planBody.plan, usedGB: planBody.usedGB }));
         baseline.plan = planForm(plan); draft.plan = { ...draft.plan, usedGB: '' };
@@ -342,11 +350,11 @@ export function initPanelSettings(root: HTMLElement, persistent: boolean): { ren
     if (loading) return;
     loading = true; error = ''; note = ''; status();
     try {
-      const [g, p, s, auth, factor, tg] = await Promise.all([
+      const [g, p, s, auth, factor, tg, ip] = await Promise.all([
         api<GeneralStatus>('panel/general'), api<PlanStatus>('system/plan'), api<SubscriptionStatus>('panel/subscription'),
-        api<{ username: string }>('auth/status'), api<{ enabled: boolean }>('auth/2fa'), api<TelegramStatus>('panel/telegram'),
+        api<{ username: string }>('auth/status'), api<{ enabled: boolean }>('auth/2fa'), api<TelegramStatus>('panel/telegram'), api<IPLimitSettings>('panel/iplimit'),
       ]);
-      general = g; plan = p; subscription = s; username = auth.username; twoFactor = factor.enabled; telegram = tg;
+      general = g; ipLimit = ip; plan = p; subscription = s; username = auth.username; twoFactor = factor.enabled; telegram = tg;
       try { interfaces = (await api<{ interfaces: string[] }>('system/status')).interfaces ?? []; } catch { interfaces = []; }
       baseline = saved(); draft = copy(baseline); reloadRequired = false;
     } catch (reason) { error = `${(reason as Error).message}${t('；点“重新读取”重试。', '; click Reload to retry.')}`; }

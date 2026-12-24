@@ -23,15 +23,14 @@ import (
 )
 
 // IP上限：每10秒读取Xray的在线IP（policy statsUserOnline，按连接计数，连接全断即下线），
-// 同一客户端同时在线的源IP超过上限时保留最新连接的IP，将最早连接的IP经root防火墙助手在该入站端口封禁10分钟；
-// 当保留的新IP离线（未封禁在线IP数低于上限）或10分钟到期时自动解封。不读访问日志，不踢掉整个客户端。
+// 连续超限达到宽限期才封禁最早连接的 IP，保留最新连接。出现空位时可提前解封。
 const (
-	ipLimitDocument  = "iplimit"
-	ipLimitInterval  = 10 * time.Second
-	ipBanDuration    = 10 * time.Minute
-	ipNotifyCooldown = 30 * time.Minute
-	ipReassertEvery  = time.Minute // 定期重申封禁，防止防火墙重载冲掉规则
-	maxRFC3339Unix   = 253402300799
+	ipLimitDocument     = "iplimit"
+	ipLimitInterval     = 10 * time.Second
+	legacyIPBanDuration = 10 * time.Minute
+	ipNotifyCooldown    = 30 * time.Minute
+	ipReassertEvery     = time.Minute // 定期重申封禁，防止防火墙重载冲掉规则
+	maxRFC3339Unix      = 253402300799
 )
 
 type onlineIP struct {
@@ -40,18 +39,20 @@ type onlineIP struct {
 }
 
 type ipBan struct {
-	ClientID  string    `json:"clientId"`
-	IP        string    `json:"ip"`
-	Port      int       `json:"port,omitempty"`
-	Protocol  string    `json:"protocol,omitempty"`
-	Until     time.Time `json:"until"`
-	Manual    bool      `json:"manual,omitempty"`
-	Permanent bool      `json:"permanent,omitempty"`
+	ClientID    string    `json:"clientId"`
+	IP          string    `json:"ip"`
+	Port        int       `json:"port,omitempty"`
+	Protocol    string    `json:"protocol,omitempty"`
+	Until       time.Time `json:"until"`
+	AutoMinutes int       `json:"autoMinutes,omitempty"`
+	Manual      bool      `json:"manual,omitempty"`
+	Permanent   bool      `json:"permanent,omitempty"`
 }
 
 type ipLimitRecord struct {
-	Bans   []ipBan `json:"bans"`
-	Exempt []ipBan `json:"exempt"` // 兼容旧记录；不再参与上限判定，下一次采样清空。
+	Penalties map[string]ipPenalty `json:"penalties,omitempty"`
+	Bans      []ipBan              `json:"bans"`
+	Exempt    []ipBan              `json:"exempt"` // 兼容旧记录；不再参与上限判定，下一次采样清空。
 }
 
 type trackedIP struct{ first, lastOnline time.Time }
@@ -60,6 +61,8 @@ type ipLimiter struct {
 	opMu         sync.Mutex   // 串行化采样封禁与手动封禁/解封，不阻塞只读状态查询
 	mu           sync.RWMutex // 仅保护内存快照和采样状态，严禁跨外部命令或数据库I/O持有
 	tracked      map[string]map[string]trackedIP
+	grace        map[string]ipGraceWindow // 每轮生成新表，发布后只读
+	graceSeconds int
 	online       map[string][]onlineIP
 	onlineGen    engineGen
 	sampledAt    time.Time
@@ -88,6 +91,8 @@ func (l *ipLimiter) issueText() string {
 
 // 采样状态与防火墙助手独立。记录的是本代最后一次成功采样时间，不是接口请求时间。
 type ipSample struct {
+	grace        map[string]ipGraceWindow
+	graceSeconds int
 	online       map[string][]onlineIP
 	state, issue string
 	sampledAt    time.Time
@@ -96,7 +101,7 @@ type ipSample struct {
 func (l *ipLimiter) snapshotFor(current engineGen, now time.Time) ipSample {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	sample := ipSample{state: "pending", issue: l.issue}
+	sample := ipSample{state: "pending", issue: l.issue, graceSeconds: l.graceSeconds}
 	if !l.onlineGen.same(current) {
 		return sample
 	}
@@ -110,6 +115,7 @@ func (l *ipLimiter) snapshotFor(current engineGen, now time.Time) ipSample {
 		sample.state = "stale"
 	default:
 		sample.state = "ready"
+		sample.grace = l.grace
 		sample.online = make(map[string][]onlineIP, len(l.online))
 		for id, ips := range l.online {
 			sample.online[id] = append([]onlineIP(nil), ips...)
@@ -516,7 +522,11 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 		return
 	}
 	targets, beforeGen, targetsOK := rt.activeIPLimitTargets(workspace)
-	skipDecisions := false
+	settings, settingsRevision, settingsErr := readIPLimitSettings(ctx, rt.state)
+	skipDecisions := settingsErr != nil
+	if settingsErr != nil {
+		note(i18n.New("读取 IP 超限设置失败，已暂停自动判定", "IP limit settings unavailable. Automatic decisions paused."))
+	}
 	if !targetsOK {
 		// 草稿未应用且旧策略快照无IP上限信息：只清理自然到期记录并展示在线IP，不按未应用草稿撤销未到期封禁，也暂停新封禁/提前解封。
 		skipDecisions = true
@@ -531,6 +541,13 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 	}
 	originalBans := append([]ipBan(nil), record.Bans...)
 	dedupedBans, changed := dedupeIPBans(record.Bans, now)
+	for id, penalty := range record.Penalties {
+		target, exists := targets[id]
+		if now.Sub(penalty.Last) >= ipPenaltyReset || (targetsOK && (!exists || target.Limit <= 0)) {
+			delete(record.Penalties, id)
+			changed = true
+		}
+	}
 	if len(record.Exempt) > 0 {
 		changed = true
 	}
@@ -589,7 +606,11 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 			if expiredAutoStart[ban.ClientID] == nil {
 				expiredAutoStart[ban.ClientID] = map[string]time.Time{}
 			}
-			started := ban.Until.Add(-ipBanDuration)
+			duration := legacyIPBanDuration
+			if ban.AutoMinutes > 0 {
+				duration = time.Duration(ban.AutoMinutes) * time.Minute
+			}
+			started := ban.Until.Add(-duration)
 			if prev, exists := expiredAutoStart[ban.ClientID][ban.IP]; !exists || started.After(prev) {
 				expiredAutoStart[ban.ClientID][ban.IP] = started
 			}
@@ -600,13 +621,19 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 		l.reasserted = now
 	}
 	type notifyEvent struct {
-		clientID    string
-		target      ipLimitTarget
-		observed    int
-		keep, added []string
+		clientID          string
+		target            ipLimitTarget
+		observed, minutes int
+		keep, added       []string
 	}
 	events := []notifyEvent{}
 	nextOnline := map[string][]onlineIP{}
+	nextGrace := map[string]ipGraceWindow{}
+	previousGrace := l.grace
+	if !l.onlineGen.same(beforeGen) {
+		previousGrace = nil
+		clear(l.tracked)
+	}
 	keepPrevOnline := false
 	online, err := sampleOnlineIPs(ctx, rt)
 	sampledAt := time.Now()
@@ -655,7 +682,7 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 			for _, item := range ips {
 				onlineSet[item.IP] = true
 			}
-			// 当保留的新IP离线、当前未封禁在线IP数低于上限时，自动提前解除本客户端的10分钟超限封禁（不影响手动封禁）。
+			// 当保留的新IP离线、当前未封禁在线IP数低于上限时，自动提前解除本客户端的超限封禁（不影响手动封禁）。
 			if limited && target.Limit > 0 {
 				unbannedOnline := 0
 				for _, item := range ips {
@@ -792,6 +819,12 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 			if len(excess) == 0 {
 				continue
 			}
+			window := previousGrace[clientID].observe(now, target.Limit, settingsRevision, settings.GraceSeconds)
+			nextGrace[clientID] = window
+			if now.Before(window.until) {
+				continue
+			}
+			penalty, minutes := record.Penalties[clientID].next(now)
 			added := []string{}
 			for _, ip := range excess {
 				pending := []ipBan{}
@@ -808,7 +841,7 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 					if already {
 						continue
 					}
-					ban := ipBan{ClientID: clientID, IP: ip, Port: endpoint.Port, Protocol: endpoint.Protocol, Until: now.Add(ipBanDuration)}
+					ban := ipBan{ClientID: clientID, IP: ip, Port: endpoint.Port, Protocol: endpoint.Protocol, AutoMinutes: minutes, Until: now.Add(time.Duration(minutes) * time.Minute)}
 					if err := rt.ipBan(ctx, "ban", ban); err != nil {
 						note(err)
 						if !errors.Is(err, errIPLimitHelper) && !errors.Is(err, errIPLimitHelperOld) {
@@ -850,13 +883,18 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 				changed = true
 			}
 			if len(added) > 0 {
+				if record.Penalties == nil {
+					record.Penalties = map[string]ipPenalty{}
+				}
+				record.Penalties[clientID] = penalty
+				delete(nextGrace, clientID)
 				// 部分封禁可能失败，触发时的在线数不能由成功封禁数反推。
-				events = append(events, notifyEvent{clientID: clientID, target: target, observed: len(keep) + len(excess), keep: keep, added: added})
+				events = append(events, notifyEvent{clientID: clientID, target: target, observed: len(keep) + len(excess), minutes: minutes, keep: keep, added: added})
 			}
 		}
 	}
 	if changed {
-		data, _ := json.Marshal(ipLimitRecord{Bans: bans})
+		data, _ := json.Marshal(ipLimitRecord{Bans: bans, Penalties: record.Penalties})
 		if _, err := rt.state.SaveDocument(ctx, ipLimitDocument, revision, data); err != nil {
 			recoverCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			ok := wasSynced
@@ -881,6 +919,7 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 		}
 	}
 	l.mu.Lock()
+	l.grace, l.graceSeconds = nextGrace, settings.GraceSeconds
 	if !keepPrevOnline {
 		if !l.onlineGen.same(beforeGen) {
 			l.sampledAt = time.Time{}
@@ -898,13 +937,13 @@ func (rt *Runtime) ipLimitTick(ctx context.Context, now time.Time) {
 		rt.logs.Add("iplimit.ban")
 		if now.Sub(l.notified[ev.clientID]) >= ipNotifyCooldown {
 			l.notified[ev.clientID] = now
-			notifyIPLimit(rt.state, rt, ev.target, ev.observed, ev.keep, ev.added)
+			notifyIPLimit(rt.state, rt, ev.target, ev.observed, ev.minutes, ev.keep, ev.added)
 		}
 	}
 }
 
 // notifyIPLimit经Telegram（已启用时）发送超限提醒；同一客户端30分钟内只提醒一次。
-func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, observed int, keep, banned []string) {
+func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, observed, minutes int, keep, banned []string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -918,8 +957,8 @@ func notifyIPLimit(state *store.Store, rt *Runtime, target ipLimitTarget, observ
 			ports = append(ports, fmt.Sprintf("%d/%s", endpoint.Port, endpoint.Protocol))
 		}
 		status := telegramIPs{count: observed, limit: target.Limit}
-		text := fmt.Sprintf(i18n.Pick(lang, "🚫 <b>o-ui IP 上限</b>\n👤 客户端：<code>%s</code>\n触发时：%s\n🔌 端口：%s\n⛔ 已封禁 10 分钟：%s\n✅ 保留：%s", "🚫 <b>o-ui IP limit</b>\n👤 Client: <code>%s</code>\nAt detection: %s\n🔌 Ports: %s\n⛔ Banned for 10 minutes: %s\n✅ Kept: %s"),
-			html.EscapeString(target.Name), status.text(lang), strings.Join(ports, ", "), html.EscapeString(strings.Join(banned, ", ")), html.EscapeString(strings.Join(keep, ", ")))
+		text := fmt.Sprintf(i18n.Pick(lang, "🚫 <b>o-ui IP 上限</b>\n👤 客户端：<code>%s</code>\n触发时：%s\n🔌 端口：%s\n⛔ 已封禁 %d 分钟：%s\n✅ 保留：%s", "🚫 <b>o-ui IP limit</b>\n👤 Client: <code>%s</code>\nAt detection: %s\n🔌 Ports: %s\n⛔ Ban duration: %d min · %s\n✅ Kept: %s"),
+			html.EscapeString(target.Name), status.text(lang), strings.Join(ports, ", "), minutes, html.EscapeString(strings.Join(banned, ", ")), html.EscapeString(strings.Join(keep, ", ")))
 		_, _ = telegramBroadcast(ctx, rt.telegramIdentity(s), text)
 	}()
 }
@@ -944,11 +983,12 @@ type ipLimitEndpointView struct {
 }
 
 type ipLimitClientView struct {
-	Limit     *int                   `json:"limit,omitempty"`
-	Online    []onlineIP             `json:"online"`
-	Banned    []ipBan                `json:"banned"`
-	Exempt    []ipBan                `json:"exempt"`
-	Endpoints *[]ipLimitEndpointView `json:"endpoints,omitempty"`
+	GraceUntil *time.Time             `json:"graceUntil,omitempty"`
+	Limit      *int                   `json:"limit,omitempty"`
+	Online     []onlineIP             `json:"online"`
+	Banned     []ipBan                `json:"banned"`
+	Exempt     []ipBan                `json:"exempt"`
+	Endpoints  *[]ipLimitEndpointView `json:"endpoints,omitempty"`
 }
 
 // 与网页共用生效端口和共享封禁记录。到期但尚未撤下的规则仍按封禁处理。
@@ -993,7 +1033,7 @@ func (v *ipLimitClientView) activeIPCount() int {
 	return len(seen)
 }
 
-func ipLimitClients(online map[string][]onlineIP, record ipLimitRecord, targets map[string]ipLimitTarget, endpointsKnown bool, now time.Time) map[string]*ipLimitClientView {
+func ipLimitClients(sample ipSample, record ipLimitRecord, targets map[string]ipLimitTarget, endpointsKnown bool, now time.Time) map[string]*ipLimitClientView {
 	clients := map[string]*ipLimitClientView{}
 	get := func(id string) *ipLimitClientView {
 		if clients[id] == nil {
@@ -1001,7 +1041,7 @@ func ipLimitClients(online map[string][]onlineIP, record ipLimitRecord, targets 
 		}
 		return clients[id]
 	}
-	for id, ips := range online {
+	for id, ips := range sample.online {
 		get(id).Online = ips
 	}
 	bans, _ := dedupeIPBans(record.Bans, now)
@@ -1024,14 +1064,17 @@ func ipLimitClients(online map[string][]onlineIP, record ipLimitRecord, targets 
 				endpoints = append(endpoints, ipLimitEndpointView{Port: ep.Port, Protocol: ep.Protocol})
 			}
 			entry.Endpoints = &endpoints
+			if g, pending := sample.grace[id]; pending && ok && g.limit == target.Limit && g.last.Before(g.until) && entry.activeIPCount() > target.Limit {
+				entry.GraceUntil = &g.until
+			}
 		}
 	}
 	return clients
 }
 
 func buildIPLimitViewPayload(sample ipSample, record ipLimitRecord, revision, workspaceRevision int64, targets map[string]ipLimitTarget, endpointsKnown bool, enforced bool, now time.Time) map[string]any {
-	clients := ipLimitClients(sample.online, record, targets, endpointsKnown, now)
-	result := map[string]any{"enforced": enforced, "issue": sample.issue, "clients": clients, "endpointsKnown": endpointsKnown, "revision": revision, "workspaceRevision": workspaceRevision, "serverTime": now, "sampleState": sample.state}
+	clients := ipLimitClients(sample, record, targets, endpointsKnown, now)
+	result := map[string]any{"graceSeconds": sample.graceSeconds, "enforced": enforced, "issue": sample.issue, "clients": clients, "endpointsKnown": endpointsKnown, "revision": revision, "workspaceRevision": workspaceRevision, "serverTime": now, "sampleState": sample.state}
 	if !sample.sampledAt.IsZero() {
 		result["sampledAt"] = sample.sampledAt
 	}
@@ -1247,7 +1290,7 @@ func (rt *Runtime) changeIPBan(ctx context.Context, action string, request ipBan
 		}
 		applied = append(applied, rule)
 	}
-	data, _ := json.Marshal(ipLimitRecord{Bans: bans})
+	data, _ := json.Marshal(ipLimitRecord{Bans: bans, Penalties: record.Penalties})
 	if _, err := rt.state.SaveDocument(ctx, ipLimitDocument, revision, data); err != nil {
 		if !rollback() {
 			return 500, errors.New(l.issueText())

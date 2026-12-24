@@ -57,7 +57,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   };
   const serverNow = () => Date.now() + trafficClockOffset;
   type IPBan = { clientId: string; ip: string; until: string; manual?: boolean; permanent?: boolean; port?: number; protocol?: string };
-  type IPLimitView = { sampleState?: 'pending' | 'ready' | 'failed' | 'stale'; sampledAt?: string; enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { limit?: number; online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
+  type IPLimitView = { graceSeconds?: number; sampleState?: 'pending' | 'ready' | 'failed' | 'stale'; sampledAt?: string; enforced: boolean; endpointsKnown?: boolean; issue: string; revision: number; workspaceRevision: number; serverTime: string; clients: Record<string, { limit?: number; graceUntil?: string; online: { ip: string; lastSeen: string }[]; banned: IPBan[]; exempt: IPBan[]; endpoints?: { port: number; protocol: string }[] }> };
   let ipView: IPLimitView | null = null;
   let ipDialogRefresh: (() => void) | null = null, ipDialogClock: (() => void) | null = null;
   let ipDialogGeneration = 0;
@@ -158,7 +158,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
   });
   const clientFields = (client: ClientInput) => `<div class="form-grid">${input(t('客户端名称', 'Client name'), 'name', client.name, 'required maxlength="64" autocomplete="off"')}
     ${input(t('流量上限（GB）', 'Traffic quota (GB)'), 'quotaGB', client.quotaGB, 'type="number" min="0" max="1000000" step="any" required', persistent ? t('0 表示不限；按上传加下载的累计流量计算。', '0 means unlimited; counts total upload plus download.') : t('0 表示不限；用量为演示数值。', '0 means unlimited; usage is demo data.'))}
-    ${input(t('IP 上限', 'IP limit'), 'ipLimit', client.ipLimit, 'type="number" min="0" max="10000" step="1" required', persistent ? t('0 表示不限；同时在线的 IP 超过上限时，保留最新连接的 IP，最早连接的 IP 在全部关联入站端口封禁 10 分钟，新 IP 离线后自动提前解封（双栈设备可能同时占用 IPv4 与 IPv6 两个源 IP；需要服务器上的防火墙助手）。', '0 means unlimited; when concurrent online IPs exceed the limit, the newest IPs are kept and the earliest connected IPs are banned on all linked inbound ports for 10 minutes, lifting automatically once newer IPs go offline (dual-stack devices may use both IPv4 and IPv6 source IPs; requires the server firewall helper).') : t('0 表示不限；演示数据不执行。', '0 means unlimited; not enforced for demo data.'))}</div>
+    ${input(t('IP 上限', 'IP limit'), 'ipLimit', client.ipLimit, 'type="number" min="0" max="10000" step="1" required', persistent ? t('0 表示不限。持续超限时保留最新 IP，在全部关联入站端口封禁最早连接的 IP。有空位时提前解封。双栈可能占用两个 IP，需要防火墙助手。', '0 means unlimited. If still over the limit after the grace period, the oldest IPs are banned on all linked ports until a slot opens or the ban expires. Dual-stack devices may use two IPs. Requires the firewall helper.') : t('0 表示不限；演示数据不执行。', '0 means unlimited; not enforced for demo data.'))}</div>
     <div class="form-field expiry-field"><span id="expiry-label">${t('到期时间', 'Expiry')}</span><div id="expiry-picker" role="group" aria-labelledby="expiry-label"></div></div>
     ${check(persistent ? t('允许订阅（保存后在连接信息中生成订阅链接）', 'Allow subscription (generate the link in connection info after saving)') : t('开启订阅（仅保存演示选项，不生成订阅地址）', 'Enable subscription (demo option only; no link is generated)'), 'subscription', client.subscription)}
     ${persistent ? input(t('反向代理标签（可选，仅 VLESS）', 'Reverse tag (optional, VLESS only)'), 'reverseTag', client.reverseTag ?? '', 'maxlength="64" autocomplete="off" placeholder="r-home"', t('填写后，使用此客户端连接的桥接端（如家里运行 Xray 的设备）可建立反向隧道；在 Xray 设置 → 路由规则里把目标选为“反向代理 · 该标签”，匹配的流量就经桥接端访问其所在网络。', 'With a tag, a bridge using this client (such as a home device running Xray) can open a reverse tunnel; in Xray settings → Routing rules, choose "Reverse · this tag" as the target to send matching traffic through the bridge into its network.')) : ''}`;
@@ -423,6 +423,7 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
     if (automatic) bannedText = automatic === banned
       ? t(`超限已封禁 ${automatic}`, `Banned for IP limit: ${automatic}`)
       : bannedText + t(`（超限 ${automatic}）`, ` (${automatic} for IP limit)`);
+    if (over && view?.graceUntil) return { text: `${count} / ${limit} ${t('宽限中', 'Grace period')}`, className: 'text-button is-ip-grace', bannedText };
     return { text: `${count ?? '—'} / ${limit || '∞'} ${t('在线 IP', 'online IPs')}`, className: over ? 'text-button is-over-limit' : 'text-button', bannedText };
   };
   // 同一入站端口的封禁在共享客户端间可见，操作前明确范围与时长。
@@ -458,16 +459,17 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
       });
       const sample = ipSampleState();
       const online = sample === 'ready' ? activeOnlineIPs(client) : [];
+      const graceUntil = sample === 'ready' && view.graceUntil && validTime(view.graceUntil) ? view.graceUntil : '';
       const key = JSON.stringify({
-        ready, failed, ipError, sample, selected,
+        ready, failed, ipError, sample, selected, graceUntil, graceSeconds: ipView?.graceSeconds,
         rev: ipView?.revision ?? null, wsRev: ipView?.workspaceRevision ?? null, issue: ipView?.issue ?? '', enforced: ipView?.enforced ?? null,
         online: online.map(o => [o.ip, o.lastSeen]),
         banned: banned.map(b => [b.ip, b.until, b.permanent ?? false, b.manual ?? false]),
       });
-      return { banned, online, key, sample };
+      return { banned, online, key, sample, graceUntil };
     };
     const render = () => {
-      let { banned, online, key, sample } = dialogSnapshot();
+      let { banned, online, key, sample, graceUntil } = dialogSnapshot();
       if (selected && !online.some(item => item.ip === selected) && !banned.some(item => item.ip === selected)) {
         selected = '';
         selectionView = null;
@@ -482,11 +484,14 @@ export function initManagement(root: HTMLElement, refreshIcons: () => void, navi
         : sample === 'pending' ? t('等待采集在线 IP。', 'Waiting for online IP data.')
         : sample === 'stopped' ? t('核心已停止。', 'Core stopped.')
         : t('当前没有未封禁的在线 IP。', 'No unblocked IP is online.');
+      const grace = sample === 'ready' ? ipView?.graceSeconds : undefined;
+      const graceLabel = grace === undefined ? '' : grace === 0 ? t('无宽限期。', 'No grace period. ') : t(`宽限期 ${grace} 秒。`, `Grace period: ${grace}s. `);
       const selectedBan = banned.find(item => item.ip === selected);
       const changedWorkspace = reloadRequired || ready && ipView?.workspaceRevision !== revision;
       const disabled = busy || !ready || !ipView?.enforced || changedWorkspace;
       modal.innerHTML = `<form novalidate data-ip-dialog><header class="dialog-heading"><h2 id="edit-title">${t('在线 IP', 'Online IPs')} · ${esc(client.name)}</h2><button type="button" class="icon-button" data-close aria-label="${t('关闭弹窗', 'Close dialog')}">${icon('x')}</button></header><div class="edit-body ip-dialog-body">
-        <section class="ip-limit-card" aria-label="${t('IP 上限', 'IP limit')}"><p class="form-intro">${client.ipLimit ? t(`IP 上限 ${client.ipLimit}：超限时保留最新 IP，最早连接的 IP 自动封禁 10 分钟（新 IP 离线后自动解封）；手动封禁按你选择的时长执行。`, `IP limit ${client.ipLimit}: keeps the newest IPs and bans the earliest connected IPs for 10 minutes (automatically lifted when newer IPs go offline); manual bans use your chosen duration.`) : t('未设置 IP 上限，可点击下方 IP 手动封禁。', 'No IP limit is set. Click an IP below to ban it manually.')}</p>
+        <section class="ip-limit-card" aria-label="${t('IP 上限', 'IP limit')}"><p class="form-intro">${client.ipLimit ? t(`IP 上限 ${client.ipLimit}。`, `IP limit ${client.ipLimit}. `) + graceLabel + t('持续超限时保留最新 IP，最早连接的 IP 依次封禁 1、3、10 分钟。30 分钟内没有新自动封禁则重置次数，有空位时提前解封。', 'If still over the limit, the newest IPs stay connected. Older IPs are banned for 1, 3, then 10 minutes. Bans lift when slots open. The count resets after 30 minutes without a new automatic ban.') : t('未设置 IP 上限，可点击下方 IP 手动封禁。', 'No IP limit is set. Click an IP below to ban it manually.')}</p>
+        ${graceUntil ? `<p class="form-hint warning-text" role="status">${t('IP 超限宽限中', 'IP limit grace period')} · <span data-ip-until="${esc(graceUntil)}">${remaining(graceUntil)}</span></p>` : ''}
         <div class="ip-limit-settings"><label class="form-field" for="ip-limit-input">${t('IP 上限', 'IP limit')}<input id="ip-limit-input" data-ip-limit name="ipLimit" type="number" min="0" max="10000" step="1" required value="${esc(limitInput)}" ${busy || changedWorkspace ? 'disabled' : ''}></label></div>
         <p class="form-hint">${t('0 表示不限，最多 10000；仅修改当前客户端（双栈设备可能同时使用 IPv4 与 IPv6 两个源 IP）。保存后立即生效，代理连接可能短暂中断。', '0 means unlimited, up to 10000; changes this client only (dual-stack devices may use both IPv4 and IPv6 source IPs). Saving applies immediately and may briefly interrupt proxy connections.')}</p></section>
         <p class="form-hint">${t('点击 IP 管理；到期后通常在 10 秒内自动解封。', 'Click an IP to manage it. Expired bans are normally removed within 10 seconds.')}</p>

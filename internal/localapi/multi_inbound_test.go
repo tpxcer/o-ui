@@ -13,6 +13,7 @@ import (
 
 func TestMultiInboundIPLimitAndManualRollback(t *testing.T) {
 	s, rt, _, _ := subscriptionFixture(t)
+	setImmediateIPLimit(t, rt)
 	ctx := context.Background()
 	doc, _ := s.ReadDocument(ctx, "workspace")
 	var draft workspaceDraft

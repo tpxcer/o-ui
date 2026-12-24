@@ -765,7 +765,7 @@ test('IP 超限只按未封禁的不同地址和生效上限标红，轮询恢�
   const online = ['192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.3'].map(ip => ({ ip, lastSeen: now }));
   const endpoint = { port: 8443, protocol: 'tcp' };
   const ban = { ...endpoint, clientId: id, ip: online[0].ip, until: new Date(Date.now() + 600_000).toISOString() };
-  const view = { online, endpoints: [endpoint], banned: [] as (typeof ban & { manual?: boolean })[], limit: 2 };
+  const view = { online, endpoints: [endpoint], banned: [] as (typeof ban & { manual?: boolean })[], limit: 2, graceUntil: undefined as string | undefined };
   const sample = { sampleState: 'ready', serverTime: now, sampledAt: now, endpointsKnown: true, clients: { [id]: view } };
   const traffic = { serverTime: now, sampledAt: now, collecting: true, totals: {}, issue: '' };
   await withPage(async url => {
@@ -783,6 +783,11 @@ test('IP 超限只按未封禁的不同地址和生效上限标红，轮询恢�
     const poll = async () => { timers.find(timer => timer.delay === 5000)!.callback(); await settle(); };
     const html = () => root.querySelector('#list-content').innerHTML;
     assert.match(html(), /class="text-button is-over-limit" data-op="iplimit"[^>]*>3 \/ 2 在线 IP/);
+    view.graceUntil = new Date(Date.now() + 30_000).toISOString();
+    await poll();
+    assert.match(html(), /is-ip-grace[^>]*>3 \/ 2 宽限中/);
+    assert.doesNotMatch(html(), /is-over-limit|超限已封禁/);
+    view.graceUntil = undefined;
     view.banned = [ban];
     await poll();
     assert.match(html(), /2 \/ 2 在线 IP/);

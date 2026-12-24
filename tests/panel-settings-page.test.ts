@@ -41,6 +41,7 @@ function page(write: Fetcher, options: { read?: () => Promise<void>; twoFactor?:
     if (path.startsWith('auth/2fa/')) return options.twoFactor!(path, method, body);
     if (method !== 'GET') return write(path, method, body);
     if (path === 'panel/general') { reads++; await options.read?.(); return Response.json(general(720 + reads, reads - 1)); }
+    if (path === 'panel/iplimit') return Response.json({ revision: 3, data: { graceSeconds: 30 } });
     if (path === 'system/plan') return Response.json({ revision: 0, data: null, usage: null, issue: '' });
     if (path === 'panel/subscription') return Response.json({ revision: 0, data: { enabled: true, updateHours: 12, title: 'o-ui', showInfo: true, remarkClientName: true, clashEnabled: true, jsonEnabled: true, jsonFragment: false, fragmentPackets: 'tlshello', fragmentLength: '100-200', fragmentInterval: '10-20', jsonDirectIP: [], jsonDirectDomain: [] } });
     if (path === 'auth/status') return Response.json({ initialized: true, authenticated: true, username: 'pageqa', twoFactor: false });
@@ -63,6 +64,29 @@ function page(write: Fetcher, options: { read?: () => Promise<void>; twoFactor?:
   const writes = (path = 'panel/general') => calls.filter(call => call.path === path && call.method !== 'GET');
   return { root, dialog, settings, click, input, restore, confirmation, calls, writes, reads: () => reads };
 }
+
+test('IP 宽限期独立保存，0 秒有效，非法值不得提交或改写常规访问设置', async () => {
+  const view = page(async (_path, _method, body) => Response.json({ revision: body.revision + 1, data: body.data }));
+  try {
+    view.settings.render(); await settle();
+    assert.match(view.root.innerHTML, /name="ipGraceSeconds" value="30"/);
+    for (const invalid of ['', '-1', '0.5', '3601', '1e3']) {
+      view.input('ipGraceSeconds', invalid);
+      view.click('#settings-save'); await settle();
+      assert.match(view.root.querySelector('#settings-error').textContent, /宽限期/);
+    }
+    assert.equal(view.writes('panel/iplimit').length, 0);
+    for (const value of ['0', '45']) {
+      view.input('ipGraceSeconds', value);
+      view.click('#settings-save'); await settle();
+      assert.equal(view.root.querySelector('#settings-save').disabled, true);
+    }
+    assert.deepEqual(view.writes('panel/iplimit').map(call => call.body), [
+      { revision: 3, data: { graceSeconds: 0 } }, { revision: 4, data: { graceSeconds: 45 } },
+    ]);
+    assert.equal(view.writes().length, 0);
+  } finally { view.restore(); }
+});
 
 test('面板设置：保存冲突或响应丢失后保留输入，不再写旧修订，须重新读取', async t => {
   for (const network of [false, true]) await t.test(network ? '网络响应丢失' : '修订冲突', async () => {
