@@ -35,7 +35,11 @@ func compileSettings(data json.RawMessage, reverseTags ...string) (map[string]an
 		tags[tag] = true
 		protocol, _ := outbound["protocol"].(string)
 		switch protocol {
-		case "freedom", "blackhole", "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "dns", "loopback":
+		case "freedom", "blackhole", "hysteria", "dns", "loopback":
+		case "vless", "vmess", "trojan", "shadowsocks", "socks", "http":
+			if settings, ok := outbound["settings"].(map[string]any); ok {
+				outbound["settings"] = flatOutboundSettings(protocol, settings)
+			}
 		case "wireguard":
 			// 只接受用户态网络栈（如WARP出站），不创建系统网卡、不需要额外权限。
 			if settings, _ := outbound["settings"].(map[string]any); settings == nil || settings["noKernelTun"] != true {
@@ -213,4 +217,63 @@ func compileSettings(data json.RawMessage, reverseTags ...string) (map[string]an
 	advanced["stats"] = map[string]any{}
 	advanced["policy"] = map[string]any{"levels": map[string]any{"0": map[string]bool{"statsUserUplink": true, "statsUserDownlink": true, "statsUserOnline": true}}, "system": map[string]bool{"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}}
 	return advanced, nil
+}
+
+// Xray v26.12.22 起拒绝旧的 vnext/servers。仅在编译运行或测试配置时转换，
+// 不改写草稿。多服务器、多账号和字段冲突等情况原样交给官方预检。
+func flatOutboundSettings(protocol string, settings map[string]any) map[string]any {
+	field := "servers"
+	if protocol == "vless" || protocol == "vmess" {
+		field = "vnext"
+	}
+	servers, ok := settings[field].([]any)
+	if !ok || len(servers) != 1 {
+		return settings
+	}
+	headers, hasHeaders := settings["headers"]
+	if len(settings) != 1 && !(protocol == "http" && hasHeaders && len(settings) == 2) {
+		return settings
+	}
+	server, ok := servers[0].(map[string]any)
+	if !ok || server["address"] == nil || server["port"] == nil {
+		return settings
+	}
+	if protocol == "trojan" || protocol == "shadowsocks" {
+		return server
+	}
+	flat := map[string]any{"address": server["address"], "port": server["port"]}
+	if hasHeaders {
+		flat["headers"] = headers
+	}
+	optionalUser := protocol == "http" || protocol == "socks"
+	if optionalUser && len(server) == 2 {
+		return flat
+	}
+	accounts, ok := server["users"].([]any)
+	if !ok || len(server) != 3 {
+		return settings
+	}
+	if optionalUser && len(accounts) == 0 {
+		return flat
+	}
+	if len(accounts) != 1 {
+		return settings
+	}
+	account, ok := accounts[0].(map[string]any)
+	if !ok {
+		return settings
+	}
+	// HTTP/SOCKS 扁平格式中空用户名代表不认证，不能丢弃原有认证信息。
+	if username, _ := account["user"].(string); optionalUser && username == "" {
+		return settings
+	}
+	for key, value := range account {
+		switch key {
+		case "level", "email", "id", "encryption", "flow", "security", "experiments", "user", "pass":
+			flat[key] = value
+		default:
+			return settings
+		}
+	}
+	return flat
 }
