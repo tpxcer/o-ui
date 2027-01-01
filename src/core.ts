@@ -15,8 +15,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return api<T>(`core/${path}`, options);
 }
 
-// afterSwitch在版本安装并选择成功后执行（用户2026-11-08要求确认后直接重启生效），返回给用户看的结果。
-export function initCore(refreshIcons: () => void, onStatus: (status: CoreStatus | null) => void, afterSwitch: () => Promise<string>): { openPicker: () => void } {
+export function initCore(refreshIcons: () => void, onStatus: (status: CoreStatus | null) => void, restartRunning: () => Promise<string>): { openPicker: () => void } {
   let status: CoreStatus | null = null;
   let releases: CoreRelease[] = [];
   let selected = DEFAULT_CORE_VERSION;
@@ -125,8 +124,15 @@ export function initCore(refreshIcons: () => void, onStatus: (status: CoreStatus
     try {
       status = await request<CoreStatus>('install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version }) });
       selected = status.selected; onStatus(status);
+      // 下载期间运行状态可能变化。只按安装响应决定是否重启，避免首页轮询滞后或失败导致误判。
+      if (status.runtime !== 'running') {
+        message = status.runtime === 'stopped'
+          ? t('已选择新版本。Xray 当前未运行，下次启动时使用。', 'New version selected. Xray is not running; it will be used on the next start.')
+          : t('已选择新版本。无法确认 Xray 运行状态，未自动重启，请刷新首页核对。', 'New version selected. Xray status is unknown, so no restart was requested. Refresh the dashboard to check.');
+        return;
+      }
       message = `${t('已安装并选择 v', 'Installed and selected v')}${status.selected}${t('，正在应用…', ', applying…')}`; paint();
-      try { message = await afterSwitch(); }
+      try { message = await restartRunning(); }
       catch (reason) { message = ''; error = `${t('已选择 v', 'Selected v')}${status.selected}${t('，但用新版本重启 Xray 失败：', ', but restarting Xray with it failed: ')}${(reason as Error).message}`; }
     } catch (reason) {
       error = (reason as Error).message; message = t('未确认切换成功，请刷新本机状态。', 'The switch could not be confirmed; refresh the status.');

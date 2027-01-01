@@ -12,7 +12,7 @@ hooks.deregister();
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { resolve, promise }; }
 const status = (selected = '26.7.28', busy = false): CoreStatus => ({
-  selected, busy, defaultVersion: '26.7.28', previous: selected === '26.7.28' ? '26.6.27' : '26.7.28', installed: ['26.7.28', '26.6.27'], platform: 'test', runtime: 'not-started',
+  selected, busy, defaultVersion: '26.7.28', previous: selected === '26.7.28' ? '26.6.27' : '26.7.28', installed: ['26.7.28', '26.6.27'], platform: 'test', runtime: 'running',
 });
 const releases = () => Response.json({ releases: [{ version: '26.7.28', prerelease: true, url: 'https://github.com/XTLS/Xray-core/releases/tag/v26.7.28' }] });
 class Control {
@@ -138,6 +138,27 @@ test('确认切换后安装成功才应用一次，应用期间不能重复提�
     assert.equal(seen.at(-1)?.selected, '26.6.27'); assert.equal(control(picker, '#core-picker-submit').disabled, false);
   }, () => applying);
 });
+
+for (const [before, runtime, expected, feedback] of [
+  ['stopped', 'running', ['26.6.27'], /已用新版本重启/],
+  ['running', 'stopped', [], /当前未运行，下次启动时使用/],
+  ['running', 'not-configured', [], /无法确认 Xray 运行状态/],
+  ['running', undefined, [], /无法确认 Xray 运行状态/],
+] as const) {
+  test(`切换仅按安装结果决定是否重启，安装前 ${before}，安装后 ${runtime}`, async () => {
+    await withPage(async (path, options) => {
+      if (options?.method === 'POST') return Response.json({ ...status('26.6.27'), runtime });
+      if (path === '/api/core/releases') return releases();
+      return Response.json({ ...status(), runtime: before });
+    }, async ({ core, picker, confirm, switched }) => {
+      await settle(); core.openPicker(); await settle(); select(picker, '26.6.27');
+      control(picker, '#core-picker-submit').fire(); control(confirm, '#core-install-confirm').fire(); await settle();
+      assert.deepEqual(switched, expected);
+      assert.match(picker.innerHTML, feedback);
+      assert.equal(control(picker, '#core-picker-submit').disabled, false);
+    });
+  });
+}
 
 test('低于 v26.5.3 的核心标为不兼容，不能选择、确认或切回', async () => {
   let writes = 0;
